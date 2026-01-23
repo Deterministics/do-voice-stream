@@ -7,7 +7,7 @@ const PORT = process.env.PORT || 10000;
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN;
-const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-realtime"; // can override w/ env
+const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-realtime"; // override with env
 
 if (!OPENAI_API_KEY) {
   console.error("Missing env: OPENAI_API_KEY");
@@ -20,7 +20,6 @@ if (!DASHBOARD_TOKEN) {
 
 /**
  * One active call at a time is the simplest operationally.
- * If you need multi-call routing later, we’ll key dashboard subscriptions by callSid/streamSid.
  */
 let activeCall = null; // { callSid, streamSid, twilioWs, openaiWs, dashboardClients:Set, ... }
 
@@ -45,9 +44,7 @@ function sendWsJson(ws, obj) {
 function broadcastToDashboard(payload) {
   if (!activeCall) return;
   for (const client of activeCall.dashboardClients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(JSON.stringify(payload));
-    }
+    if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(payload));
   }
 }
 
@@ -95,60 +92,69 @@ function resetActiveCall(reason) {
 }
 
 /**
+ * IMPORTANT FIX:
+ * - Twilio media is appended continuously.
+ * - OpenAI Realtime transcription does NOT reliably emit transcript events
+ *   unless we COMMIT the input_audio_buffer (typically on VAD speech_stopped).
+ */
+function commitOpenAIAudioBuffer(tag = "") {
+  if (!activeCall?.openaiWs || activeCall.openaiWs.readyState !== WebSocket.OPEN) return;
+
+  // Commit => tells server "process what you have into a conversation item"
+  sendWsJson(activeCall.openaiWs, { type: "input_audio_buffer.commit" });
+
+  // Clear => start fresh for next utterance (prevents mixing segments)
+  sendWsJson(activeCall.openaiWs, { type: "input_audio_buffer.clear" });
+
+  broadcastToDashboard({
+    type: "audio.committed",
+    ts: nowIso(),
+    callSid: activeCall?.callSid,
+    tag,
+  });
+}
+
+/**
  * OpenAI Realtime WS connection.
- * Docs show server-to-server WebSocket with Authorization Bearer header. :contentReference[oaicite:3]{index=3}
  */
 function openOpenAIRealtimeForCall(callSid) {
   const url = `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(OPENAI_MODEL)}`;
 
   const openaiWs = new WebSocket(url, {
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-    },
+    headers: { Authorization: `Bearer ${OPENAI_API_KEY}` },
   });
 
   openaiWs.on("open", () => {
     console.log(`[${nowIso()}] OpenAI Realtime connected`, { callSid, model: OPENAI_MODEL });
 
     // Configure session:
-    // - input_audio_format g711_ulaw matches Twilio Media Streams payload (mulaw @ 8k). :contentReference[oaicite:4]{index=4}
-    // - modalities ["text"] so we only get text back (no audio generation).
-    // - enable input_audio_transcription for live transcript events. :contentReference[oaicite:5]{index=5}
-    // - server_vad stays on; we’ll generate suggestions continuously (timer) and cancel on speech start.
+    // - g711_ulaw matches Twilio Media Streams payload.
+    // - enable input_audio_transcription so we get transcript events.
+    // - server_vad so we can commit on speech_stopped + cancel suggestions on speech_started.
     sendWsJson(openaiWs, {
       type: "session.update",
       session: {
         type: "realtime",
         modalities: ["text"],
         input_audio_format: "g711_ulaw",
-        // output_audio_format can stay default; we are not using audio output
-        // output_audio_format: "g711_ulaw",
 
-        // Transcription runs async; we use it to display what caller said. :contentReference[oaicite:6]{index=6}
         input_audio_transcription: {
           model: "gpt-4o-mini-transcribe",
           language: "en",
         },
 
-        // Server VAD gives us speech_started/speech_stopped signals.
-        // interrupt_response:true cancels model output when caller starts talking again. :contentReference[oaicite:7]{index=7}
         turn_detection: {
           type: "server_vad",
           create_response: false,
           interrupt_response: true,
-          // You can tune these later if you want tighter behavior:
-          // prefix_padding_ms: 100,
-          // silence_duration_ms: 250,
         },
 
-        // Global instructions for suggestion generation.
-        // Keep it short and “readable by an agent in real time”.
         instructions: [
           "You are a real-time call assistant for Deterministic Outcomes.",
-          "Your job: suggest exactly what the human agent should say next, while the caller is speaking.",
+          "Suggest exactly what the human agent should say next while the caller is speaking.",
           "Be concise. Output 1–2 short sentences max.",
           "Ask one clarifying question if needed.",
-          "Avoid filler. Avoid disclaimers unless required.",
+          "Avoid filler.",
         ].join("\n"),
       },
     });
@@ -165,9 +171,6 @@ function openOpenAIRealtimeForCall(callSid) {
     const evt = safeJsonParse(raw.toString());
     if (!evt || !evt.type) return;
 
-    // Debug (optional): uncomment for full stream visibility
-    // console.log("openai_evt", evt);
-
     switch (evt.type) {
       case "error": {
         console.error(`[${nowIso()}] OpenAI error`, evt.error || evt);
@@ -180,7 +183,7 @@ function openOpenAIRealtimeForCall(callSid) {
         break;
       }
 
-      // Transcript deltas (best-effort, may arrive incrementally). :contentReference[oaicite:8]{index=8}
+      // Transcript events
       case "conversation.item.input_audio_transcription.delta": {
         broadcastToDashboard({
           type: "transcript.delta",
@@ -202,17 +205,14 @@ function openOpenAIRealtimeForCall(callSid) {
         break;
       }
 
-      // VAD events (useful for UI + canceling output when caller starts speaking).
+      // VAD events
       case "input_audio_buffer.speech_started": {
         if (activeCall) {
           activeCall.callerSpeaking = true;
 
-          // Hard-cancel any in-progress suggestion stream so we don’t talk over caller.
+          // Cancel any in-progress suggestion so we don’t talk over caller.
           if (activeCall.openaiResponseInProgress) {
-            sendWsJson(activeCall.openaiWs, {
-              type: "response.cancel",
-              // omit response_id to cancel default conversation response :contentReference[oaicite:9]{index=9}
-            });
+            sendWsJson(activeCall.openaiWs, { type: "response.cancel" });
           }
         }
 
@@ -226,20 +226,23 @@ function openOpenAIRealtimeForCall(callSid) {
 
       case "input_audio_buffer.speech_stopped": {
         if (activeCall) activeCall.callerSpeaking = false;
+
         broadcastToDashboard({
           type: "vad.speech_stopped",
           ts: nowIso(),
           callSid: activeCall?.callSid,
         });
+
+        // 🔥 FIX: commit buffer here so transcription actually finalizes and emits events
+        commitOpenAIAudioBuffer("vad.speech_stopped");
         break;
       }
 
-      // Suggestion streaming (text deltas). :contentReference[oaicite:10]{index=10}
+      // Suggestion streaming (text deltas)
       case "response.created": {
         if (activeCall) {
           activeCall.openaiResponseInProgress = true;
           activeCall.lastResponseId = evt.response?.id || null;
-          // reset suggestion buffer for UI
           activeCall.suggestionText = "";
           broadcastToDashboard({
             type: "suggestion.started",
@@ -287,10 +290,8 @@ function openOpenAIRealtimeForCall(callSid) {
         break;
       }
 
-      default: {
-        // ignore other events by default
+      default:
         break;
-      }
     }
   });
 
@@ -322,36 +323,28 @@ function openOpenAIRealtimeForCall(callSid) {
 /**
  * Trigger suggestions continuously with a tight loop.
  * Requirement: “as the customer speaks” (not post-call).
- *
- * We keep it:
- * - Sub-second cadence (default 650ms)
- * - Cancel suggestions automatically when caller starts speaking (via VAD interrupt + response.cancel)
  */
 function startSuggestionLoop() {
   if (!activeCall) return;
 
-  const cadenceMs = 650; // tune down if you want more aggressive updates
+  const cadenceMs = 650;
   activeCall.suggestionTimer = setInterval(() => {
     if (!activeCall) return;
     const ws = activeCall.openaiWs;
-
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
     // Don’t spam: if a response is already streaming, skip.
     if (activeCall.openaiResponseInProgress) return;
 
-    // If we have received audio recently, generate a “what to say next” suggestion.
+    // If we have received audio recently, generate a suggestion.
     const sinceAudioMs = Date.now() - (activeCall.lastAudioAt || 0);
-    if (sinceAudioMs > 2000) return; // no recent caller audio -> no need
+    if (sinceAudioMs > 2000) return;
 
     sendWsJson(ws, {
       type: "response.create",
       response: {
         modalities: ["text"],
-        // Keep outputs short (agent reads live).
         max_output_tokens: 90,
-
-        // Per-response override prompt. :contentReference[oaicite:11]{index=11}
         instructions: [
           "Generate the best next thing the agent should say RIGHT NOW.",
           "Output only the agent’s words (no labels).",
@@ -364,11 +357,11 @@ function startSuggestionLoop() {
 
 /**
  * HTTP server:
- * - Serves /health
- * - Serves /dashboard (static HTML) with minimal UI
+ * - /health
+ * - /dashboard (HTML)
  */
 const server = http.createServer((req, res) => {
-  const { pathname, query } = parseUrl(req.url, true);
+  const { pathname } = parseUrl(req.url, true);
 
   if (pathname === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -383,13 +376,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === "/dashboard") {
-    // Serve a minimal HTML page. Token can be provided as ?token=... (dashboard will use it for WS)
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(DASHBOARD_HTML);
     return;
   }
 
-  // Default
   res.writeHead(404, { "Content-Type": "text/plain" });
   res.end("Not found");
 });
@@ -397,7 +388,7 @@ const server = http.createServer((req, res) => {
 /**
  * Two WebSocket servers on the same port:
  * - /stream    : Twilio Media Streams
- * - /dashboard : Agent dashboard
+ * - /dashboard : Agent dashboard WS
  */
 const wssTwilio = new WebSocketServer({ noServer: true });
 const wssDash = new WebSocketServer({ noServer: true });
@@ -406,23 +397,18 @@ server.on("upgrade", (req, socket, head) => {
   const { pathname, query } = parseUrl(req.url, true);
 
   if (pathname === "/stream") {
-    wssTwilio.handleUpgrade(req, socket, head, (ws) => {
-      wssTwilio.emit("connection", ws, req);
-    });
+    wssTwilio.handleUpgrade(req, socket, head, (ws) => wssTwilio.emit("connection", ws, req));
     return;
   }
 
   if (pathname === "/dashboard") {
-    // Simple token gate for dashboard WS
     const token = query?.token;
     if (token !== DASHBOARD_TOKEN) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
     }
-    wssDash.handleUpgrade(req, socket, head, (ws) => {
-      wssDash.emit("connection", ws, req);
-    });
+    wssDash.handleUpgrade(req, socket, head, (ws) => wssDash.emit("connection", ws, req));
     return;
   }
 
@@ -434,7 +420,6 @@ wssDash.on("connection", (ws) => {
   console.log(`[${nowIso()}] Dashboard client connected`);
 
   if (!activeCall) {
-    // Create a holding set for clients even if no call is active yet.
     activeCall = {
       callSid: null,
       streamSid: null,
@@ -452,14 +437,11 @@ wssDash.on("connection", (ws) => {
 
   activeCall.dashboardClients.add(ws);
 
-  // Initial status
   ws.send(
     JSON.stringify({
       type: "status",
       ts: nowIso(),
-      activeCall: activeCall.callSid
-        ? { callSid: activeCall.callSid, streamSid: activeCall.streamSid }
-        : null,
+      activeCall: activeCall.callSid ? { callSid: activeCall.callSid, streamSid: activeCall.streamSid } : null,
     })
   );
 
@@ -467,11 +449,7 @@ wssDash.on("connection", (ws) => {
     console.log(`[${nowIso()}] Dashboard client disconnected`);
     if (activeCall) {
       activeCall.dashboardClients.delete(ws);
-
-      // If there is no Twilio call and no dashboard clients, clear placeholder state.
-      if (!activeCall.twilioWs && activeCall.dashboardClients.size === 0) {
-        activeCall = null;
-      }
+      if (!activeCall.twilioWs && activeCall.dashboardClients.size === 0) activeCall = null;
     }
   });
 });
@@ -479,24 +457,22 @@ wssDash.on("connection", (ws) => {
 wssTwilio.on("connection", (ws) => {
   console.log(`[${nowIso()}] Twilio stream connected`);
 
-  // If an old call is still around, hard reset it.
-  if (activeCall?.twilioWs) {
-    resetActiveCall("new call connected");
-  }
+  if (activeCall?.twilioWs) resetActiveCall("new call connected");
 
-  activeCall = activeCall || {
-    callSid: null,
-    streamSid: null,
-    twilioWs: null,
-    openaiWs: null,
-    dashboardClients: new Set(),
-    openaiResponseInProgress: false,
-    callerSpeaking: false,
-    lastAudioAt: 0,
-    suggestionText: "",
-    suggestionTimer: null,
-    lastResponseId: null,
-  };
+  activeCall =
+    activeCall || {
+      callSid: null,
+      streamSid: null,
+      twilioWs: null,
+      openaiWs: null,
+      dashboardClients: new Set(),
+      openaiResponseInProgress: false,
+      callerSpeaking: false,
+      lastAudioAt: 0,
+      suggestionText: "",
+      suggestionTimer: null,
+      lastResponseId: null,
+    };
 
   activeCall.twilioWs = ws;
 
@@ -513,10 +489,8 @@ wssTwilio.on("connection", (ws) => {
 
       console.log(`[${nowIso()}] Stream started`, { callSid, streamSid });
 
-      // Open OpenAI realtime session for this call
       activeCall.openaiWs = openOpenAIRealtimeForCall(callSid);
 
-      // Start suggestion loop
       startSuggestionLoop();
 
       broadcastToDashboard({
@@ -529,20 +503,17 @@ wssTwilio.on("connection", (ws) => {
     }
 
     if (data.event === "media") {
-      // Twilio sends base64 µ-law (g711 ulaw) @ 8000Hz. :contentReference[oaicite:12]{index=12}
       const b64 = data?.media?.payload;
       if (!b64) return;
 
       activeCall.lastAudioAt = Date.now();
 
-      // Forward directly to OpenAI input_audio_buffer.append (base64 bytes) :contentReference[oaicite:13]{index=13}
       if (activeCall.openaiWs && activeCall.openaiWs.readyState === WebSocket.OPEN) {
         sendWsJson(activeCall.openaiWs, {
           type: "input_audio_buffer.append",
           audio: b64,
         });
       }
-
       return;
     }
 
@@ -551,6 +522,10 @@ wssTwilio.on("connection", (ws) => {
         callSid: activeCall?.callSid,
         streamSid: activeCall?.streamSid,
       });
+
+      // Commit one last time in case Twilio stops before VAD speech_stopped fires.
+      commitOpenAIAudioBuffer("twilio.stop");
+
       resetActiveCall("twilio stop");
       return;
     }
@@ -558,11 +533,14 @@ wssTwilio.on("connection", (ws) => {
 
   ws.on("close", () => {
     console.log(`[${nowIso()}] Twilio stream disconnected`);
+    // same safety commit
+    commitOpenAIAudioBuffer("twilio.ws.close");
     resetActiveCall("twilio ws close");
   });
 
   ws.on("error", (err) => {
     console.error(`[${nowIso()}] Twilio WS error`, err);
+    commitOpenAIAudioBuffer("twilio.ws.error");
     resetActiveCall("twilio ws error");
   });
 });
@@ -573,10 +551,6 @@ server.listen(PORT, () => {
   console.log(`Dashboard:    http(s)://<host>/dashboard   (WS: /dashboard?token=...)`);
 });
 
-/**
- * Minimal dashboard HTML served at /dashboard
- * (kept inline so you don’t add a framework or extra build step).
- */
 const DASHBOARD_HTML = `<!doctype html>
 <html>
 <head>
@@ -632,13 +606,8 @@ const DASHBOARD_HTML = `<!doctype html>
   let callSid = null;
   let streamSid = null;
 
-  function setConn(state) {
-    connEl.textContent = state;
-  }
-
-  function setStatus(s) {
-    statusEl.textContent = s || "";
-  }
+  function setConn(state) { connEl.textContent = state; }
+  function setStatus(s) { statusEl.textContent = s || ""; }
 
   function setCallMeta() {
     callMetaEl.textContent = callSid ? ("callSid: " + callSid + " | streamSid: " + streamSid) : "No active call yet.";
@@ -646,10 +615,7 @@ const DASHBOARD_HTML = `<!doctype html>
 
   function connect() {
     const token = tokenEl.value.trim();
-    if (!token) {
-      setStatus("Enter DASHBOARD_TOKEN.");
-      return;
-    }
+    if (!token) { setStatus("Enter DASHBOARD_TOKEN."); return; }
 
     const proto = (location.protocol === "https:") ? "wss" : "ws";
     const url = proto + "://" + location.host + "/dashboard?token=" + encodeURIComponent(token);
@@ -658,29 +624,15 @@ const DASHBOARD_HTML = `<!doctype html>
     setStatus("connecting...");
     setConn("connecting");
 
-    ws.onopen = () => {
-      setConn("connected");
-      setStatus("");
-    };
-
-    ws.onclose = () => {
-      setConn("disconnected");
-      setStatus("closed");
-    };
-
-    ws.onerror = () => {
-      setConn("error");
-      setStatus("ws error");
-    };
+    ws.onopen = () => { setConn("connected"); setStatus(""); };
+    ws.onclose = () => { setConn("disconnected"); setStatus("closed"); };
+    ws.onerror = () => { setConn("error"); setStatus("ws error"); };
 
     ws.onmessage = (e) => {
       const msg = JSON.parse(e.data);
 
       if (msg.type === "status") {
-        if (msg.activeCall) {
-          callSid = msg.activeCall.callSid;
-          streamSid = msg.activeCall.streamSid;
-        }
+        if (msg.activeCall) { callSid = msg.activeCall.callSid; streamSid = msg.activeCall.streamSid; }
         setCallMeta();
         return;
       }
@@ -690,6 +642,7 @@ const DASHBOARD_HTML = `<!doctype html>
         streamSid = msg.streamSid;
         transcriptEl.textContent = "";
         suggestionEl.textContent = "";
+        vadMetaEl.textContent = "";
         setCallMeta();
         return;
       }
@@ -700,35 +653,20 @@ const DASHBOARD_HTML = `<!doctype html>
         return;
       }
 
-      if (msg.type === "transcript.delta") {
-        transcriptEl.textContent += msg.delta;
+      if (msg.type === "audio.committed") {
+        // useful debug signal
+        // vadMetaEl.textContent = "audio committed (" + (msg.tag || "") + ")";
         return;
       }
 
-      if (msg.type === "transcript.completed") {
-        transcriptEl.textContent += "\\n";
-        return;
-      }
+      if (msg.type === "transcript.delta") { transcriptEl.textContent += msg.delta; return; }
+      if (msg.type === "transcript.completed") { transcriptEl.textContent += "\\n"; return; }
 
-      if (msg.type === "suggestion.started") {
-        suggestionEl.textContent = "";
-        return;
-      }
+      if (msg.type === "suggestion.started") { suggestionEl.textContent = ""; return; }
+      if (msg.type === "suggestion.delta") { suggestionEl.textContent += msg.delta; return; }
 
-      if (msg.type === "suggestion.delta") {
-        suggestionEl.textContent += msg.delta;
-        return;
-      }
-
-      if (msg.type === "vad.speech_started") {
-        vadMetaEl.textContent = "caller speaking…";
-        return;
-      }
-
-      if (msg.type === "vad.speech_stopped") {
-        vadMetaEl.textContent = "caller paused";
-        return;
-      }
+      if (msg.type === "vad.speech_started") { vadMetaEl.textContent = "caller speaking…"; return; }
+      if (msg.type === "vad.speech_stopped") { vadMetaEl.textContent = "caller paused"; return; }
 
       if (msg.type === "openai.error") {
         vadMetaEl.textContent = "OpenAI error: " + (msg.error?.message || JSON.stringify(msg.error));
