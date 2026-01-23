@@ -1,9 +1,18 @@
 "use strict";
 
-const http = require("http");
-const url = require("url");
-const WebSocket = require("ws");
-const express = require("express");
+/**
+ * server.js (ESM)
+ * - Twilio Media Streams WS: /stream
+ * - Dashboard page: /dashboard
+ * - Dashboard WS: /dashboard?token=...
+ * - Health: /health
+ * - Twilio callback sink: /twilio-stream-status (204)
+ */
+
+import http from "http";
+import { parse as parseUrl } from "url";
+import express from "express";
+import WebSocket, { WebSocketServer } from "ws";
 
 // --------------------
 // ENV
@@ -13,24 +22,31 @@ const PORT = Number(process.env.PORT || 10000);
 const DASHBOARD_TOKEN = (process.env.DASHBOARD_TOKEN || "").trim();
 const OPENAI_API_KEY = (process.env.OPENAI_API_KEY || "").trim();
 
-// IMPORTANT: your screenshot shows OPENAI_MODEL = gpt-4o-mini-realtime-preview (bad)
-// Force safe default unless you explicitly set a known-good one.
-const OPENAI_MODEL_RAW = (process.env.OPENAI_MODEL || "").trim();
-const OPENAI_MODEL =
-  OPENAI_MODEL_RAW && OPENAI_MODEL_RAW.startsWith("gpt-realtime")
-    ? OPENAI_MODEL_RAW
-    : "gpt-realtime";
+// Use your Render env directly. Your screenshot shows gpt-4o-mini-realtime-preview.
+// This is a valid model doc page: gpt-4o-mini-realtime-preview :contentReference[oaicite:7]{index=7}
+const OPENAI_MODEL = (process.env.OPENAI_MODEL || "gpt-4o-mini-realtime-preview").trim();
 
 // --------------------
 // App
 // --------------------
 const app = express();
+app.use(express.json({ limit: "2mb" }));
+app.use(express.urlencoded({ extended: true }));
 
+let activeCallSid = null;
+
+// Health
 app.get("/health", (req, res) => {
   res.json({ ok: true, ts: new Date().toISOString(), activeCall: activeCallSid || null });
 });
 
-// Minimal dashboard HTML (works with your existing “token + connect” flow)
+// Twilio “status callback” sink (stop Twilio 404 noise)
+// Return 204 No Content or 200 OK.
+app.all("/twilio-stream-status", (req, res) => {
+  res.status(204).send();
+});
+
+// Minimal dashboard HTML
 app.get("/dashboard", (req, res) => {
   res.setHeader("content-type", "text/html; charset=utf-8");
   res.end(`<!doctype html>
@@ -76,6 +92,12 @@ app.get("/dashboard", (req, res) => {
     document.getElementById("status").textContent = s;
   }
 
+  function appendTranscript(t) {
+    const el = document.getElementById("transcript");
+    if (el.textContent === "No active call yet.") el.textContent = "";
+    el.textContent += t;
+  }
+
   function connect() {
     const t = document.getElementById("token").value.trim();
     if (!t) return alert("Enter DASHBOARD_TOKEN");
@@ -90,7 +112,8 @@ app.get("/dashboard", (req, res) => {
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type === "call") {
-          document.getElementById("transcript").textContent = msg.text || "";
+          if (msg.append) appendTranscript(msg.text || "");
+          else document.getElementById("transcript").textContent = msg.text || "";
         } else if (msg.type === "suggestion") {
           document.getElementById("suggestion").textContent = msg.text || "";
         } else if (msg.type === "status") {
@@ -110,15 +133,11 @@ app.get("/dashboard", (req, res) => {
 // HTTP server + WS upgrade
 // --------------------
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ noServer: true });
+const wss = new WebSocketServer({ noServer: true });
 
-// Connected dashboard clients
+// Dashboard clients
 const dashboardClients = new Set();
 
-// Twilio call state
-let activeCallSid = null;
-
-// Utility: broadcast to dashboards
 function dashBroadcast(obj) {
   const data = JSON.stringify(obj);
   for (const ws of dashboardClients) {
@@ -127,36 +146,50 @@ function dashBroadcast(obj) {
 }
 
 // --------------------
-// OpenAI Realtime WS per current WebSocket docs
+// OpenAI Realtime WS
 // --------------------
 function openOpenAIRealtime() {
   if (!OPENAI_API_KEY) throw new Error("Missing OPENAI_API_KEY");
 
+  // Realtime WebSocket guide :contentReference[oaicite:8]{index=8}
   const wsUrl = `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(OPENAI_MODEL)}`;
 
   const openaiWs = new WebSocket(wsUrl, {
     headers: {
       Authorization: `Bearer ${OPENAI_API_KEY}`,
+      // This header is required for Realtime WS flows :contentReference[oaicite:9]{index=9}
+      "OpenAI-Beta": "realtime=v1",
     },
   });
 
   openaiWs.on("open", () => {
-    // Configure session for transcription from telephony µ-law (pcmu)
-    // Current docs support audio input format type "audio/pcmu" for telephony.
+    dashBroadcast({ type: "status", text: "openai connected (ws open)" });
+
+    // Twilio media stream payload is g711 ulaw (μ-law). Realtime accepts g711_ulaw. :contentReference[oaicite:10]{index=10}
+    // Turn on input transcription so we receive conversation.item.input_audio_transcription.delta events. :contentReference[oaicite:11]{index=11}
     openaiWs.send(
       JSON.stringify({
         type: "session.update",
         session: {
-          // keep it transcription-only for now (you can add response generation later)
           modalities: ["text"],
-          input_audio_format: { type: "audio/pcmu" },
-          // If your account supports the built-in transcription config, keep it simple:
-          // Many setups accept transcript automatically once audio is appended.
+
+          // Correct format enum per docs: pcm16 | g711_ulaw | g711_alaw :contentReference[oaicite:12]{index=12}
+          input_audio_format: "g711_ulaw",
+
+          // Enable transcription (choose a transcription model)
+          input_audio_transcription: {
+            model: "gpt-4o-mini-transcribe",
+          },
+
+          // Let server VAD commit automatically so transcription actually emits deltas/completions
+          turn_detection: { type: "server_vad" },
+
+          // Optional: keep it focused
+          instructions:
+            "You are transcribing a phone call. Output accurate text. No extra commentary.",
         },
       })
     );
-
-    dashBroadcast({ type: "status", text: "openai connected" });
   });
 
   openaiWs.on("message", (raw) => {
@@ -167,23 +200,24 @@ function openOpenAIRealtime() {
       return;
     }
 
-    // Different Realtime versions emit slightly different event names.
-    // Handle the common transcript payloads.
+    // Useful visibility during debug
+    if (msg.type === "session.created" || msg.type === "session.updated") {
+      dashBroadcast({ type: "status", text: `openai ${msg.type}` });
+    }
+
+    // Transcription events per docs :contentReference[oaicite:13]{index=13}
     if (
-      msg.type === "response.audio_transcript.delta" ||
-      msg.type === "response.audio_transcript.done" ||
       msg.type === "conversation.item.input_audio_transcription.delta" ||
       msg.type === "conversation.item.input_audio_transcription.completed"
     ) {
-      const delta = msg.delta || msg.transcript || msg.text || "";
-      if (delta) {
-        dashBroadcast({ type: "call", text: delta, append: true });
-      }
+      const delta = msg.delta || msg.transcript || "";
+      if (delta) dashBroadcast({ type: "call", text: delta, append: true });
     }
 
     // Surface errors directly
     if (msg.type === "error") {
-      dashBroadcast({ type: "status", text: `openai error: ${msg.error?.message || "unknown"}` });
+      const em = msg.error?.message || "unknown";
+      dashBroadcast({ type: "status", text: `openai error: ${em}` });
     }
   });
 
@@ -202,7 +236,7 @@ function openOpenAIRealtime() {
 // WS Upgrade Routing
 // --------------------
 server.on("upgrade", (req, socket, head) => {
-  const parsed = url.parse(req.url, true);
+  const parsed = parseUrl(req.url, true);
   const pathname = parsed.pathname;
 
   // Dashboard WS: /dashboard?token=...
@@ -256,9 +290,11 @@ wss.on("connection", (ws) => {
 
       if (msg.event === "start") {
         activeCallSid = msg.start?.callSid || null;
+
         dashBroadcast({
           type: "call",
           text: `callSid: ${activeCallSid || "?"} | streamSid: ${msg.start?.streamSid || "?"}\n`,
+          append: false,
         });
 
         // Open OpenAI WS on call start
@@ -271,12 +307,10 @@ wss.on("connection", (ws) => {
       }
 
       if (msg.event === "media") {
-        // Twilio sends base64 µ-law payload in msg.media.payload
         const payloadB64 = msg.media?.payload;
         if (!payloadB64) return;
 
         if (openaiWs && openaiWs.readyState === WebSocket.OPEN) {
-          // Realtime expects base64 audio bytes in input_audio_buffer.append
           openaiWs.send(
             JSON.stringify({
               type: "input_audio_buffer.append",
@@ -290,10 +324,10 @@ wss.on("connection", (ws) => {
       if (msg.event === "stop") {
         dashBroadcast({ type: "status", text: "call ended: twilio stop" });
         activeCallSid = null;
+
+        // If you want a final transcription flush, server_vad should handle commits.
+        // Still safe to close.
         if (openaiWs && openaiWs.readyState === WebSocket.OPEN) {
-          try {
-            openaiWs.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
-          } catch {}
           try {
             openaiWs.close();
           } catch {}
