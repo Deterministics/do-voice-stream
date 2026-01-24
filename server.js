@@ -1,8 +1,8 @@
 /**
- * DO Voice Stream - FINAL (stable)
- * - No manual input_audio_buffer.commit (prevents commit_empty)
- * - Uses OpenAI server_vad (turn detection)
- * - Cancels in-flight responses before starting a new one (prevents active_response error)
+ * DO Voice Stream - FIXED
+ * - Fixes invalid session.temperature (must be >= 0.6)
+ * - server_vad turn detection (no manual commit)
+ * - cancels in-flight responses before starting a new one
  */
 
 import express from "express";
@@ -29,7 +29,6 @@ app.use(express.json());
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
-// serve your dashboard page (keep yours if you already have it)
 app.get("/dashboard", (_req, res) => {
   res.setHeader("content-type", "text/html");
   res.end(`<!doctype html>
@@ -189,8 +188,6 @@ app.post("/reset", async (_req, res) => {
 
 // --- OpenAI Realtime connect ---
 function connectOpenAIRealtime() {
-  // IMPORTANT: use the official realtime WS endpoint your code already used.
-  // Keep your existing URL if different. This is the common pattern:
   const url = "wss://api.openai.com/v1/realtime?model=" + encodeURIComponent(OPENAI_MODEL);
 
   const openaiWS = new WebSocket(url, {
@@ -207,29 +204,16 @@ function connectOpenAIRealtime() {
     broadcastState();
     broadcast({ type: "log", text: `[OpenAI] connected (${OPENAI_MODEL})` });
 
-    // Session config:
-    // - server_vad handles turn detection => no commit_empty ever
-    // - input_audio_transcription enabled => you get transcript events
-    // - we only output TEXT suggestions, not voice
+    // IMPORTANT FIX:
+    // temperature must be >= 0.6 (your error was temperature=0.2 => session.update rejected)
     const sessionUpdate = {
       type: "session.update",
       session: {
         input_audio_format: INPUT_AUDIO_FORMAT,
-        turn_detection: {
-          type: "server_vad",
-          // tune if needed:
-          // threshold: 0.6,
-          // prefix_padding_ms: 200,
-          // silence_duration_ms: 450
-        },
-        input_audio_transcription: {
-          // If your account/model expects a different transcribe model name,
-          // keep this field but change the model string.
-          model: "gpt-4o-mini-transcribe"
-        },
-        // We only want text out:
+        turn_detection: { type: "server_vad" },
+        input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
         modalities: ["text"],
-        temperature: 0.2,
+        temperature: 0.8,
       },
     };
 
@@ -241,29 +225,21 @@ function connectOpenAIRealtime() {
     try { msg = JSON.parse(data.toString()); }
     catch { return; }
 
-    // Debug if needed:
-    // broadcast({ type:"log", text: "[OpenAI] " + msg.type });
-
-    // --- transcription events (most important) ---
-    // Common event names you may see:
-    // - conversation.item.input_audio_transcription.completed
-    // - input_audio_transcription.completed
-    // - response.audio_transcript.done (older patterns)
-    const t =
+    // --- transcription events ---
+    const transcript =
       (msg.type === "conversation.item.input_audio_transcription.completed" && msg.transcript) ||
       (msg.type === "input_audio_transcription.completed" && msg.transcript) ||
       null;
 
-    if (t && t.trim()) {
-      const transcript = t.trim();
-      broadcast({ type: "transcript", text: transcript });
+    if (transcript && transcript.trim()) {
+      const t = transcript.trim();
+      broadcast({ type: "transcript", text: t });
 
-      // Deduplicate rapid repeats
-      const h = crypto.createHash("sha1").update(transcript).digest("hex");
+      const h = crypto.createHash("sha1").update(t).digest("hex");
       if (h === state.lastUserTranscriptHash) return;
       state.lastUserTranscriptHash = h;
 
-      // Before creating a new suggestion response, cancel any active one
+      // cancel any active response before creating a new one
       if (state.activeResponseId) {
         try {
           openaiWS.send(JSON.stringify({ type: "response.cancel", response_id: state.activeResponseId }));
@@ -271,34 +247,30 @@ function connectOpenAIRealtime() {
         state.activeResponseId = null;
       }
 
-      // Create a new suggestion response
-      // We keep it short + agent-usable.
       openaiWS.send(JSON.stringify({
         type: "response.create",
         response: {
           modalities: ["text"],
-          // Put your deterministic-outcomes agent prompt here:
           instructions:
-`You are a real-time call coaching assistant for a sales/support agent.
+`You are a real-time call coaching assistant for Deterministic Outcomes.
 Given the caller transcript, output a concise suggested agent reply.
 Rules:
 - 2-6 sentences max.
 - Ask 1 smart follow-up question if needed.
-- No filler. No disclaimers. No meta.
-Caller said: """${transcript}"""`,
+- No filler. No meta.
+Caller said: """${t}"""`,
         }
       }));
 
       return;
     }
 
-    // --- response lifecycle / deltas ---
+    // response lifecycle
     if (msg.type === "response.created" && msg.response?.id) {
       state.activeResponseId = msg.response.id;
       return;
     }
 
-    // text streaming (delta)
     if (msg.type === "response.output_text.delta" && msg.delta) {
       broadcast({ type: "suggest_delta", delta: msg.delta });
       return;
@@ -310,16 +282,14 @@ Caller said: """${transcript}"""`,
       return;
     }
 
-    // --- errors we saw in your screenshots ---
+    // errors
     if (msg.type === "error" || msg.type === "response.error") {
       const code = msg.error?.code || msg.code;
       const message = msg.error?.message || msg.message || JSON.stringify(msg);
-
       broadcast({ type: "error", text: `${code || "error"}: ${message}` });
 
-      // Auto-recover from the exact failure you had:
       if (code === "conversation_already_has_active_response") {
-        // cancel and clear active id so next turn works
+        // force cancel and clear
         if (state.activeResponseId) {
           try {
             openaiWS.send(JSON.stringify({ type: "response.cancel", response_id: state.activeResponseId }));
@@ -337,7 +307,6 @@ Caller said: """${transcript}"""`,
     broadcast({ type: "log", text: `[OpenAI] closed ${code} ${reason || ""}` });
     broadcastState();
 
-    // If Twilio is still connected, keep going by reconnecting OpenAI
     if (state.twilioConnected) {
       broadcast({ type: "log", text: "[OpenAI] reconnecting..." });
       setTimeout(() => {
@@ -358,7 +327,6 @@ wssTwilio.on("connection", (ws) => {
   broadcast({ type: "log", text: "[Twilio] stream connected" });
   broadcastState();
 
-  // connect OpenAI per call
   connectOpenAIRealtime();
 
   ws.on("message", (data) => {
@@ -378,20 +346,15 @@ wssTwilio.on("connection", (ws) => {
       const payload = msg.media?.payload;
       if (!payload) return;
 
-      // Forward inbound audio to OpenAI
       const openaiWS = state.openaiWS;
       if (openaiWS && openaiWS.readyState === WebSocket.OPEN) {
-        openaiWS.send(JSON.stringify({
-          type: "input_audio_buffer.append",
-          audio: payload
-        }));
+        openaiWS.send(JSON.stringify({ type: "input_audio_buffer.append", audio: payload }));
       }
       return;
     }
 
     if (msg.event === "stop") {
       broadcast({ type: "log", text: "[Twilio] stop" });
-      // close OpenAI; keep dashboard up
       state.twilioConnected = false;
       broadcastState();
       safeClose(state.openaiWS);
@@ -447,7 +410,7 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 server.listen(PORT, () => {
-  console.log("BOOT_do-voice-stream_FINAL_V1");
+  console.log("BOOT_do-voice-stream_FIXED");
   console.log("PORT:", PORT);
   console.log("OPENAI_MODEL:", OPENAI_MODEL);
   console.log("Health: /health");
