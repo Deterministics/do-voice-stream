@@ -1,395 +1,481 @@
-/* server.js (ESM) - Node 18+ - Render
-   Twilio Media Streams -> OpenAI Realtime WS
-   Dashboard UI -> /dashboard + /dashboard-ws
+/* server.js (ESM) — Render + Twilio Media Streams + OpenAI Realtime
+   Fixes: input_audio_buffer_commit_empty by NEVER calling input_audio_buffer.commit.
+   Strategy: server_vad + listen for speech_stopped -> response.create
 */
 
 import http from "http";
-import { WebSocketServer, WebSocket } from "ws";
-import { parse as parseUrl } from "url";
+import WebSocket, { WebSocketServer } from "ws";
 
-// -------------------- ENV --------------------
+/* =========================
+   ENV
+========================= */
 const PORT = Number(process.env.PORT || 10000);
 
-// Dashboard auth token (optional). If set, dashboard-ws requires token.
+// If DASHBOARD_TOKEN is empty, dashboard WS auth is disabled (allowed).
 const DASHBOARD_TOKEN = (process.env.DASHBOARD_TOKEN || "").trim();
 
-// OpenAI
 const OPENAI_API_KEY = (process.env.OPENAI_API_KEY || "").trim();
 const OPENAI_MODEL = (process.env.OPENAI_MODEL || "gpt-realtime-2025-08-25").trim();
 
-// Twilio Media Streams default: G.711 μ-law @ 8k
+// Twilio Media Streams default: audio/x-mulaw;rate=8000
 const INPUT_AUDIO_FORMAT = "g711_ulaw";
 
-// OpenAI requires >= ~100ms buffered audio to commit.
-// 8kHz * 0.1s = 800 samples; ulaw is 1 byte/sample => 800 bytes
-const MIN_COMMIT_BYTES = 800;
-
-// -------------------- BOOT --------------------
-console.log("BOOT_BANNER=DO_VOICE_STREAM_v3_COMMIT_GUARD");
+// Minimal banner so you can confirm deploy version in logs
+console.log("BOOT_BANNER=DO_VOICE_STREAM_FIX_COMMIT_EMPTY_V1");
 console.log("PORT:", PORT);
 console.log("OPENAI_MODEL:", OPENAI_MODEL);
-console.log("Health:", "/health");
-console.log("Dashboard:", "/dashboard");
-console.log("Twilio WS:", "/stream");
-if (!OPENAI_API_KEY) console.warn("[WARN] OPENAI_API_KEY missing (OpenAI WS will fail).");
+console.log("Health: /health");
+console.log("Dashboard: /dashboard");
+console.log("Twilio WS: /stream");
 
-// -------------------- DASHBOARD CLIENTS --------------------
+/* =========================
+   STATE
+========================= */
+
+// Dashboard WS clients
 const dashboardClients = new Set();
 
-function broadcastToDashboards(payload) {
-  const msg = JSON.stringify(payload);
+// One active call (simple single-call server)
+let activeCall = null; // { callSid, streamSid, startedAt }
+
+// Twilio WS for the active call (optional)
+let twilioWs = null;
+
+// OpenAI WS for the active call
+let openaiWs = null;
+
+// Track if OpenAI thinks user is currently speaking (from server_vad events)
+let openaiSpeaking = false;
+
+// Track whether we’re currently streaming a response (for dashboard UX)
+let responseStreaming = false;
+
+/* =========================
+   HELPERS
+========================= */
+
+function broadcast(obj) {
+  const s = JSON.stringify(obj);
   for (const ws of dashboardClients) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(msg);
+    if (ws.readyState === WebSocket.OPEN) ws.send(s);
   }
 }
 
-function safeJsonParse(s) {
+function safeClose(ws, code = 1000, reason = "closing") {
   try {
-    return JSON.parse(s);
-  } catch {
+    ws.close(code, reason);
+  } catch {}
+}
+
+function wsIsOpen(ws) {
+  return ws && ws.readyState === WebSocket.OPEN;
+}
+
+function requireDashboardToken(urlObj) {
+  // If no token set in env, allow without auth (avoids “dashboard says closed” confusion)
+  if (!DASHBOARD_TOKEN) return true;
+  const token = (urlObj.searchParams.get("token") || "").trim();
+  return token && token === DASHBOARD_TOKEN;
+}
+
+/* =========================
+   OPENAI REALTIME
+========================= */
+
+function connectOpenAIRealtime() {
+  if (!OPENAI_API_KEY) {
+    console.error("[OpenAI] OPENAI_API_KEY missing");
+    broadcast({ type: "openai_status", status: "missing_key" });
     return null;
   }
+
+  const url = `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(OPENAI_MODEL)}`;
+
+  const ws = new WebSocket(url, {
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "OpenAI-Beta": "realtime=v1",
+    },
+  });
+
+  ws.on("open", () => {
+    console.log("[OpenAI] connected");
+    broadcast({ type: "openai_status", status: "connected", model: OPENAI_MODEL });
+
+    openaiSpeaking = false;
+    responseStreaming = false;
+
+    // IMPORTANT:
+    // - server_vad means OpenAI detects speech boundaries.
+    // - We DO NOT commit the audio buffer (fixes commit_empty).
+    // - We trigger response.create when OpenAI emits speech_stopped.
+    ws.send(
+      JSON.stringify({
+        type: "session.update",
+        session: {
+          input_audio_format: INPUT_AUDIO_FORMAT,
+          modalities: ["text"],
+          turn_detection: {
+            type: "server_vad",
+            // (Optional tuning — safe defaults)
+            // threshold: 0.5,
+            // prefix_padding_ms: 300,
+            // silence_duration_ms: 500
+          },
+          input_audio_transcription: {
+            model: "gpt-4o-mini-transcribe",
+          },
+          instructions:
+            "You are a realtime call co-pilot for a sales/service agent. " +
+            "Output short, direct suggested responses the agent can read. " +
+            "Keep it concise. Ask ONE clarifying question only when necessary.",
+        },
+      })
+    );
+  });
+
+  ws.on("message", (data) => {
+    let msg;
+    try {
+      msg = JSON.parse(data.toString("utf8"));
+    } catch {
+      console.warn("[OpenAI] non-JSON message:", data.toString("utf8").slice(0, 200));
+      return;
+    }
+
+    // Surface full error payloads (your logs showed this is critical)
+    if (msg.type === "error") {
+      console.error("[OpenAI] error event:", msg);
+      broadcast({ type: "openai_error", payload: msg });
+      return;
+    }
+
+    // Server-VAD speech boundary events (these are what we drive off)
+    // When speech stops, we request a response.
+    if (msg.type === "input_audio_buffer.speech_started") {
+      openaiSpeaking = true;
+      broadcast({ type: "vad", state: "speech_started" });
+      return;
+    }
+
+    if (msg.type === "input_audio_buffer.speech_stopped") {
+      openaiSpeaking = false;
+      broadcast({ type: "vad", state: "speech_stopped" });
+
+      // Ask the model to produce text output for the agent.
+      // NOTE: No commit. OpenAI already knows the turn ended from server_vad.
+      if (wsIsOpen(ws)) {
+        responseStreaming = true;
+        broadcast({ type: "agent_begin" });
+
+        ws.send(
+          JSON.stringify({
+            type: "response.create",
+            response: {
+              modalities: ["text"],
+              // Keep responses tight and readable on calls
+              // (If the model ignores, still fine)
+              instructions:
+                "Write the next best agent reply in 1–4 sentences. " +
+                "If needed, add a single clarifying question at the end.",
+            },
+          })
+        );
+      }
+      return;
+    }
+
+    // Transcript event
+    if (msg.type === "conversation.item.input_audio_transcription.completed") {
+      const text = msg?.transcription?.text || "";
+      if (text) broadcast({ type: "transcript", text });
+      return;
+    }
+
+    // Agent response streaming
+    if (msg.type === "response.text.delta") {
+      const delta = msg?.delta || "";
+      if (delta) broadcast({ type: "agent_delta", text: delta });
+      return;
+    }
+
+    if (msg.type === "response.completed") {
+      responseStreaming = false;
+      broadcast({ type: "agent_done" });
+      return;
+    }
+
+    // Useful lifecycle logs (keep minimal)
+    if (msg.type === "session.created" || msg.type === "session.updated") {
+      console.log("[OpenAI]", msg.type);
+      return;
+    }
+  });
+
+  ws.on("close", (code, reason) => {
+    const r = Buffer.isBuffer(reason) ? reason.toString("utf8") : String(reason || "");
+    console.warn(`[OpenAI] closed code=${code} reason=${r}`);
+    broadcast({ type: "openai_status", status: "closed", code, reason: r });
+
+    // Don’t kill the server — just mark state.
+    openaiWs = null;
+    openaiSpeaking = false;
+    responseStreaming = false;
+  });
+
+  ws.on("error", (err) => {
+    console.error("[OpenAI] ws error:", err?.message || err);
+    broadcast({ type: "openai_status", status: "ws_error", message: String(err?.message || err) });
+  });
+
+  // Keepalive ping
+  const pingTimer = setInterval(() => {
+    if (!wsIsOpen(ws)) return;
+    try {
+      ws.ping();
+    } catch {}
+  }, 15000);
+
+  ws.on("close", () => clearInterval(pingTimer));
+  ws.on("error", () => clearInterval(pingTimer));
+
+  return ws;
 }
 
-function nowTs() {
-  return Date.now();
-}
+/* =========================
+   HTTP SERVER + ROUTES
+========================= */
 
-function b64DecodedByteLen(b64) {
-  try {
-    return Buffer.from(b64, "base64").length;
-  } catch {
-    return 0;
-  }
-}
-
-// -------------------- HTTP SERVER --------------------
 const server = http.createServer((req, res) => {
-  const u = parseUrl(req.url || "", true);
+  const url = new URL(req.url, `http://${req.headers.host}`);
 
-  if (u.pathname === "/" || u.pathname === "/health") {
+  if (url.pathname === "/" || url.pathname === "/health") {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, service: "do-voice-stream", ts: nowTs() }));
+    res.end(
+      JSON.stringify({
+        ok: true,
+        activeCall,
+        openai: wsIsOpen(openaiWs) ? "connected" : "disconnected",
+        speaking: openaiSpeaking,
+        responding: responseStreaming,
+      })
+    );
     return;
   }
 
-  if (u.pathname === "/dashboard" || u.pathname === "/dashboard/") {
+  if (url.pathname === "/dashboard" || url.pathname === "/dashboard/") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end(getDashboardHtml({ injectedToken: DASHBOARD_TOKEN }));
+    res.end(getDashboardHtml());
     return;
   }
 
-  res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-  res.end("not found");
+  // Optional: TwiML helper endpoint
+  if (url.pathname === "/twiml") {
+    const host = url.host;
+    const streamUrl = `wss://${host}/stream`;
+    res.writeHead(200, { "content-type": "text/xml" });
+    res.end(`<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Connect>
+    <Stream url="${streamUrl}" />
+  </Connect>
+</Response>`);
+    return;
+  }
+
+  res.writeHead(404, { "content-type": "text/plain" });
+  res.end("not found\n");
 });
 
-// -------------------- WS SERVERS --------------------
+/* =========================
+   WEBSOCKET SERVERS
+========================= */
+
 const wssDashboard = new WebSocketServer({ noServer: true });
 const wssTwilio = new WebSocketServer({ noServer: true });
 
-// -------------------- UPGRADE ROUTING --------------------
 server.on("upgrade", (req, socket, head) => {
-  const u = parseUrl(req.url || "", true);
+  const url = new URL(req.url, `http://${req.headers.host}`);
 
-  if (u.pathname === "/dashboard-ws") {
-    if (DASHBOARD_TOKEN) {
-      const token = String(u.query.token || "");
-      if (token !== DASHBOARD_TOKEN) {
-        socket.destroy();
-        return;
-      }
+  if (url.pathname === "/dashboard/ws") {
+    if (!requireDashboardToken(url)) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
     }
     wssDashboard.handleUpgrade(req, socket, head, (ws) => {
-      wssDashboard.emit("connection", ws);
+      wssDashboard.emit("connection", ws, req);
     });
     return;
   }
 
-  if (u.pathname === "/stream") {
+  if (url.pathname === "/stream") {
     wssTwilio.handleUpgrade(req, socket, head, (ws) => {
-      wssTwilio.emit("connection", ws);
+      wssTwilio.emit("connection", ws, req);
     });
     return;
   }
 
+  socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
   socket.destroy();
 });
 
-// -------------------- DASHBOARD WS --------------------
+/* =========================
+   DASHBOARD WS HANDLER
+========================= */
+
 wssDashboard.on("connection", (ws) => {
   dashboardClients.add(ws);
-  ws.send(JSON.stringify({ type: "status", message: "dashboard_connected", ts: nowTs() }));
+
+  // Send initial snapshot
+  ws.send(
+    JSON.stringify({
+      type: "snapshot",
+      activeCall,
+      openai: wsIsOpen(openaiWs) ? { status: "connected", model: OPENAI_MODEL } : { status: "disconnected", model: OPENAI_MODEL },
+      speaking: openaiSpeaking,
+      responding: responseStreaming,
+      token_required: Boolean(DASHBOARD_TOKEN),
+    })
+  );
 
   ws.on("close", () => dashboardClients.delete(ws));
   ws.on("error", () => dashboardClients.delete(ws));
 });
 
-// -------------------- TWILIO WS (per call) --------------------
-wssTwilio.on("connection", (twilioWs) => {
+/* =========================
+   TWILIO WS HANDLER
+========================= */
+
+wssTwilio.on("connection", (ws) => {
   console.log("[Twilio] stream connected");
-  broadcastToDashboards({ type: "twilio_status", status: "connected", ts: nowTs() });
+  twilioWs = ws;
 
-  let openaiWs = null;
-  let openaiReady = false;
-
-  // bytes appended since last commit
-  let audioBytesInBuffer = 0;
-
-  // OpenAI can say speech stopped even when we have basically nothing.
-  // We'll mark "turn ended", then a timer decides whether commit is legal.
-  let pendingTurnEnd = false;
-
-  // prevent any accidental double-commit
-  let commitInFlight = false;
-
-  function openaiSend(obj) {
-    if (openaiWs && openaiWs.readyState === WebSocket.OPEN) {
-      openaiWs.send(JSON.stringify(obj));
-    }
+  // Ensure OpenAI is up as soon as Twilio connects
+  if (!wsIsOpen(openaiWs)) {
+    openaiWs = connectOpenAIRealtime();
   }
 
-  function canCommit() {
-    return audioBytesInBuffer >= MIN_COMMIT_BYTES && !commitInFlight;
-  }
-
-  function commitAndRequestResponse(trigger) {
-    if (!canCommit()) return;
-
-    commitInFlight = true;
-
-    // DEBUG proof in logs
-    console.log(`[COMMIT] trigger=${trigger} bytes=${audioBytesInBuffer}`);
-
-    openaiSend({ type: "input_audio_buffer.commit" });
-    openaiSend({
-      type: "response.create",
-      response: { modalities: ["text"], max_output_tokens: 240 },
-    });
-
-    // reset buffer counter for next turn
-    audioBytesInBuffer = 0;
-    pendingTurnEnd = false;
-
-    // unlock shortly after
-    setTimeout(() => {
-      commitInFlight = false;
-    }, 200);
-  }
-
-  // Timer: if we saw speech_stopped, only commit if bytes >= threshold.
-  // If bytes are too small, drop the commit attempt (no error spam).
-  const turnTimer = setInterval(() => {
-    if (!openaiReady) return;
-    if (!pendingTurnEnd) return;
-
-    if (canCommit()) {
-      commitAndRequestResponse("timer_after_speech_stopped");
+  ws.on("message", (data) => {
+    let msg;
+    try {
+      msg = JSON.parse(data.toString("utf8"));
+    } catch {
       return;
     }
-
-    // If speech ended but we don't have enough audio, DO NOT COMMIT.
-    // Clear pending flag so we don't spin forever.
-    console.log(`[SKIP_COMMIT] bytes=${audioBytesInBuffer} (<${MIN_COMMIT_BYTES})`);
-    pendingTurnEnd = false;
-  }, 120);
-
-  function connectOpenAI() {
-    if (!OPENAI_API_KEY) {
-      broadcastToDashboards({ type: "openai_status", status: "missing_api_key", ts: nowTs() });
-      return;
-    }
-
-    const wsUrl = `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(OPENAI_MODEL)}`;
-
-    openaiWs = new WebSocket(wsUrl, {
-      headers: {
-        Authorization: `Bearer ${OPENAI_API_KEY}`,
-        "OpenAI-Beta": "realtime=v1",
-      },
-    });
-
-    openaiWs.on("open", () => {
-      openaiReady = true;
-      console.log("[OpenAI] connected");
-      broadcastToDashboards({ type: "openai_status", status: "connected", ts: nowTs() });
-
-      openaiSend({
-        type: "session.update",
-        session: {
-          modalities: ["text", "audio"],
-          input_audio_format: INPUT_AUDIO_FORMAT,
-          output_audio_format: INPUT_AUDIO_FORMAT,
-          turn_detection: { type: "server_vad" },
-          input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
-          instructions:
-            "You are a live call copilot. Provide short, actionable suggested replies for the human agent. " +
-            "Do not mention system messages. Ask one tight question only if required.",
-        },
-      });
-    });
-
-    openaiWs.on("message", (data) => {
-      const msg = safeJsonParse(data.toString());
-      if (!msg) return;
-
-      if (msg.type === "conversation.transcription.delta") {
-        broadcastToDashboards({ type: "transcript", text: msg.delta || "" });
-        return;
-      }
-
-      if (msg.type === "response.output_text.delta") {
-        broadcastToDashboards({ type: "agent_suggestion", text: msg.delta || "" });
-        return;
-      }
-
-      // Mark end-of-turn; commit happens ONLY via timer+threshold.
-      if (msg.type === "input_audio_buffer.speech_stopped") {
-        pendingTurnEnd = true;
-        console.log(`[VAD] speech_stopped bytes=${audioBytesInBuffer}`);
-        return;
-      }
-
-      if (msg.type === "input_audio_buffer.speech_started") {
-        // optional: clear pending end when new speech begins
-        pendingTurnEnd = false;
-        console.log("[VAD] speech_started");
-        return;
-      }
-
-      if (msg.type === "error") {
-        console.error("[OpenAI] error event:", msg);
-        broadcastToDashboards({
-          type: "openai_status",
-          status: "error",
-          message: msg.error?.message || "unknown_error",
-          code: msg.error?.code,
-          ts: nowTs(),
-        });
-
-        // If OpenAI complains about commit empty, that means some commit happened.
-        // With this file, commits only happen via commitAndRequestResponse() with logging.
-        if (msg.error?.code === "input_audio_buffer_commit_empty") {
-          commitInFlight = false;
-          pendingTurnEnd = false;
-          audioBytesInBuffer = 0;
-          console.warn("[OpenAI] commit_empty -> reset local state");
-        }
-        return;
-      }
-    });
-
-    openaiWs.on("close", (code, reason) => {
-      openaiReady = false;
-      const r = reason?.toString?.() || "";
-      console.warn("[OpenAI] closed", code, r);
-      broadcastToDashboards({ type: "openai_status", status: "closed", code, reason: r, ts: nowTs() });
-    });
-
-    openaiWs.on("error", (err) => {
-      openaiReady = false;
-      console.error("[OpenAI] ws error:", err?.message || err);
-      broadcastToDashboards({
-        type: "openai_status",
-        status: "ws_error",
-        message: String(err?.message || err),
-        ts: nowTs(),
-      });
-    });
-  }
-
-  connectOpenAI();
-
-  // Twilio inbound frames
-  twilioWs.on("message", (data) => {
-    const msg = safeJsonParse(data.toString());
-    if (!msg) return;
 
     if (msg.event === "start") {
-      audioBytesInBuffer = 0;
-      pendingTurnEnd = false;
-      commitInFlight = false;
-      console.log("[Twilio] start", msg.start?.streamSid || "");
-      broadcastToDashboards({ type: "twilio_status", status: "start", streamSid: msg.start?.streamSid, ts: nowTs() });
+      const callSid = msg?.start?.callSid || null;
+      const streamSid = msg?.start?.streamSid || null;
+
+      activeCall = { callSid, streamSid, startedAt: new Date().toISOString() };
+      console.log("[Twilio] start", activeCall);
+
+      broadcast({ type: "call_start", activeCall });
+
+      // Reconnect OpenAI cleanly per call start (prevents stale state)
+      if (openaiWs) safeClose(openaiWs, 1000, "new_call");
+      openaiWs = connectOpenAIRealtime();
       return;
     }
 
     if (msg.event === "media") {
-      const payload = msg.media?.payload || "";
-      if (!payload) return;
+      const b64 = msg?.media?.payload;
+      if (!b64) return;
 
-      // Count bytes no matter what; used for debug + commit threshold
-      const bytes = b64DecodedByteLen(payload);
-      audioBytesInBuffer += bytes;
-
-      // Only append if OpenAI ready
-      if (openaiReady) {
-        openaiSend({ type: "input_audio_buffer.append", audio: payload });
+      // Forward audio to OpenAI
+      if (wsIsOpen(openaiWs)) {
+        openaiWs.send(
+          JSON.stringify({
+            type: "input_audio_buffer.append",
+            audio: b64,
+          })
+        );
+      } else {
+        // If OpenAI dropped, try to recover once
+        broadcast({ type: "openai_status", status: "reconnecting" });
+        openaiWs = connectOpenAIRealtime();
       }
-
       return;
     }
 
     if (msg.event === "stop") {
       console.log("[Twilio] stop");
-      broadcastToDashboards({ type: "twilio_status", status: "stop", ts: nowTs() });
+      broadcast({ type: "call_stop", activeCall });
 
-      // IMPORTANT: Do NOT do a final commit here.
-      // It’s the #1 way to trigger commit_empty at hangup.
+      activeCall = null;
 
-      try {
-        openaiWs?.close();
-      } catch {}
+      // Close OpenAI session after call ends
+      if (openaiWs) safeClose(openaiWs, 1000, "call_end");
+      openaiWs = null;
+
+      broadcast({ type: "call_state", activeCall });
       return;
     }
   });
 
-  twilioWs.on("close", () => {
+  ws.on("close", () => {
     console.log("[Twilio] stream closed");
-    broadcastToDashboards({ type: "twilio_status", status: "closed", ts: nowTs() });
-    clearInterval(turnTimer);
-    try {
-      openaiWs?.close();
-    } catch {}
+    twilioWs = null;
+
+    // Do NOT kill OpenAI immediately; but if no call, close it.
+    if (!activeCall && openaiWs) {
+      safeClose(openaiWs, 1000, "twilio_closed_no_call");
+      openaiWs = null;
+    }
+
+    broadcast({ type: "twilio_status", status: "closed" });
   });
 
-  twilioWs.on("error", (err) => {
+  ws.on("error", (err) => {
     console.error("[Twilio] ws error:", err?.message || err);
-    broadcastToDashboards({ type: "twilio_status", status: "error", message: String(err?.message || err), ts: nowTs() });
-    clearInterval(turnTimer);
-    try {
-      openaiWs?.close();
-    } catch {}
+    broadcast({ type: "twilio_status", status: "error", message: String(err?.message || err) });
   });
 });
 
-// -------------------- START --------------------
-server.listen(PORT, () => {
-  console.log(`HTTP listening on ${PORT}`);
-});
+/* =========================
+   DASHBOARD HTML
+========================= */
 
-// -------------------- DASHBOARD UI --------------------
-function getDashboardHtml({ injectedToken }) {
-  const tokenJs = JSON.stringify(injectedToken || "");
-
+function getDashboardHtml() {
   return `<!doctype html>
 <html>
 <head>
-<meta charset="utf-8" />
-<title>Live Call Assist</title>
-<style>
-  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 18px; }
-  .row { display: flex; gap: 16px; }
-  .col { flex: 1; }
-  textarea { width: 100%; height: 260px; padding: 10px; font-size: 14px; }
-  .pill { display:inline-block; padding: 4px 10px; border-radius: 999px; background:#eee; margin-left: 8px; font-size: 12px; }
-  .muted { color:#666; font-size:12px; margin-top:6px; }
-</style>
+  <meta charset="utf-8" />
+  <title>Live Call Assist</title>
+  <style>
+    body { font-family: Arial, sans-serif; padding: 18px; }
+    .top { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+    .pill { display:inline-block; padding:6px 10px; border-radius:999px; background:#eee; font-weight:700; }
+    .row { display:flex; gap:16px; margin-top:14px; }
+    .col { flex:1; }
+    textarea { width:100%; height:72vh; font-size:14px; }
+    .meta { margin-top:10px; color:#444; font-size:12px; }
+    .btn { padding:8px 12px; cursor:pointer; }
+    input { padding:8px; width:320px; }
+  </style>
 </head>
 <body>
-  <h2>Live Call Assist <span id="status" class="pill">connecting…</span></h2>
-  <div class="muted">Dashboard WS: <span id="wsUrl"></span></div>
+  <div class="top">
+    <h2 style="margin:0;">Live Call Assist</h2>
+    <div>
+      <span class="pill" id="dashPill">dashboard: disconnected</span>
+      <span class="pill" id="twilioPill">twilio: unknown</span>
+      <span class="pill" id="openaiPill">openai: unknown</span>
+    </div>
+  </div>
 
-  <div class="row" style="margin-top:14px;">
+  <div class="meta">
+    <div>
+      Dashboard WS token:
+      <input id="token" placeholder="${DASHBOARD_TOKEN ? "enter token" : "not required"}" />
+      <button class="btn" id="btn">Connect</button>
+    </div>
+    <div id="callMeta"></div>
+    <div id="errMeta" style="color:#b00020; font-weight:700;"></div>
+  </div>
+
+  <div class="row">
     <div class="col">
       <h3>Transcript (live)</h3>
       <textarea id="transcript" readonly></textarea>
@@ -401,66 +487,126 @@ function getDashboardHtml({ injectedToken }) {
   </div>
 
 <script>
-  const statusEl = document.getElementById("status");
-  const wsUrlEl = document.getElementById("wsUrl");
+  const dashPill = document.getElementById("dashPill");
+  const twilioPill = document.getElementById("twilioPill");
+  const openaiPill = document.getElementById("openaiPill");
+  const callMeta = document.getElementById("callMeta");
+  const errMeta = document.getElementById("errMeta");
+
+  const tokenEl = document.getElementById("token");
+  const btn = document.getElementById("btn");
+
   const transcriptEl = document.getElementById("transcript");
   const agentEl = document.getElementById("agent");
 
-  const INJECTED_TOKEN = ${tokenJs};
-
-  function buildWsUrl() {
-    const base =
-      (location.protocol === "https:" ? "wss://" : "ws://") +
-      location.host +
-      "/dashboard-ws";
-
-    if (INJECTED_TOKEN) {
-      return base + "?token=" + encodeURIComponent(INJECTED_TOKEN);
-    }
-    return base + (location.search || "");
-  }
-
   let ws;
-  let reconnectTimer;
 
-  function setStatus(s) { statusEl.textContent = s; }
+  function setPill(el, text) { el.textContent = text; }
+
+  function wsUrl(token) {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const t = token ? ("?token=" + encodeURIComponent(token)) : "";
+    return proto + "//" + location.host + "/dashboard/ws" + t;
+  }
 
   function connect() {
-    const url = buildWsUrl();
-    wsUrlEl.textContent = url;
+    errMeta.textContent = "";
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      try { ws.close(); } catch {}
+    }
 
-    try { ws && ws.close(); } catch {}
-    ws = new WebSocket(url);
+    const token = tokenEl.value.trim();
+    ws = new WebSocket(wsUrl(token));
 
-    ws.onopen = () => setStatus("connected");
-    ws.onclose = () => {
-      setStatus("closed");
-      clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(connect, 1000);
-    };
-    ws.onerror = () => setStatus("error");
+    ws.onopen = () => setPill(dashPill, "dashboard: connected");
+    ws.onclose = () => setPill(dashPill, "dashboard: disconnected");
+    ws.onerror = () => setPill(dashPill, "dashboard: error");
 
-    ws.onmessage = (e) => {
+    ws.onmessage = (ev) => {
       let msg;
-      try { msg = JSON.parse(e.data); } catch { return; }
+      try { msg = JSON.parse(ev.data); } catch { return; }
+
+      if (msg.type === "snapshot") {
+        setPill(openaiPill, "openai: " + msg.openai.status + (msg.openai.model ? (" ("+msg.openai.model+")") : ""));
+        setPill(twilioPill, "twilio: " + (msg.activeCall ? "call_active" : "idle"));
+        callMeta.textContent = msg.activeCall ? ("CallSid: " + msg.activeCall.callSid + " | StreamSid: " + msg.activeCall.streamSid) : "No active call";
+        return;
+      }
+
+      if (msg.type === "call_start") {
+        setPill(twilioPill, "twilio: call_active");
+        callMeta.textContent = "CallSid: " + msg.activeCall.callSid + " | StreamSid: " + msg.activeCall.streamSid;
+        transcriptEl.value += (transcriptEl.value ? "\\n" : "") + "--- call start ---";
+        agentEl.value += (agentEl.value ? "\\n" : "") + "--- call start ---\\n";
+        return;
+      }
+
+      if (msg.type === "call_stop") {
+        setPill(twilioPill, "twilio: idle");
+        callMeta.textContent = "No active call";
+        transcriptEl.value += "\\n--- call stop ---\\n";
+        agentEl.value += "\\n--- call stop ---\\n\\n";
+        return;
+      }
+
+      if (msg.type === "twilio_status") {
+        setPill(twilioPill, "twilio: " + msg.status);
+        return;
+      }
+
+      if (msg.type === "openai_status") {
+        setPill(openaiPill, "openai: " + msg.status + (msg.model ? (" ("+msg.model+")") : ""));
+        return;
+      }
+
+      if (msg.type === "openai_error") {
+        errMeta.textContent = "OpenAI ERROR: " + JSON.stringify(msg.payload);
+        return;
+      }
+
+      if (msg.type === "vad") {
+        // optional debug — keep quiet
+        return;
+      }
 
       if (msg.type === "transcript") {
-        transcriptEl.value += (msg.text || "");
+        transcriptEl.value += (transcriptEl.value ? "\\n" : "") + msg.text;
         transcriptEl.scrollTop = transcriptEl.scrollHeight;
+        return;
       }
 
-      if (msg.type === "agent_suggestion") {
-        agentEl.value += (msg.text || "");
+      if (msg.type === "agent_begin") {
+        agentEl.value += (agentEl.value.endsWith("\\n") ? "" : "\\n");
+        return;
+      }
+
+      if (msg.type === "agent_delta") {
+        agentEl.value += msg.text;
         agentEl.scrollTop = agentEl.scrollHeight;
+        return;
       }
 
-      if (msg.type === "openai_status") setStatus("openai: " + msg.status);
-      if (msg.type === "twilio_status") setStatus("twilio: " + msg.status);
+      if (msg.type === "agent_done") {
+        agentEl.value += "\\n\\n";
+        agentEl.scrollTop = agentEl.scrollHeight;
+        return;
+      }
     };
   }
 
-  connect();
+  btn.onclick = connect;
+
+  // Auto-connect if token not required
+  ${DASHBOARD_TOKEN ? "" : "connect();"}
 </script>
 </body>
 </html>`;
 }
+
+/* =========================
+   START
+========================= */
+
+server.listen(PORT, () => {
+  console.log("HTTP listening on", PORT);
+});
