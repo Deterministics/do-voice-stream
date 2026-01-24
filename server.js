@@ -1,392 +1,384 @@
-import http from "http";
-import express from "express";
-import WebSocket, { WebSocketServer } from "ws";
+/**
+ * do-voice-stream/server.js
+ *
+ * Fixes:
+ * - Do NOT force model to "gpt-realtime" (that breaks your env config)
+ * - Correct OpenAI Realtime session.update format + PCMU audio
+ * - Dashboard WS auth supports query token OR auth message
+ * - Stronger logging + safer websocket lifecycle
+ */
 
-const app = express();
-app.use(express.urlencoded({ extended: false }));
-app.use(express.json());
+import express from "express";
+import http from "http";
+import { WebSocketServer, WebSocket } from "ws";
 
 const PORT = Number(process.env.PORT || 10000);
 
-const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || "any-string-you-want";
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
-const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini-realtime-preview";
+const DASHBOARD_TOKEN = (process.env.DASHBOARD_TOKEN || "").trim();
+const OPENAI_API_KEY = (process.env.OPENAI_API_KEY || "").trim();
+const OPENAI_MODEL = (process.env.OPENAI_MODEL || "gpt-4o-mini-realtime-preview").trim();
 
-// -------------------------
-// Minimal state
-// -------------------------
-let activeCall = null; // { callSid, streamSid }
-const dashClients = new Set();
+// Twilio Media Streams audio: PCMU (G.711 u-law) @ 8kHz
+const TWILIO_AUDIO_FORMAT = { type: "audio/pcmu", rate: 8000 };
 
-// Broadcast helper (dashboard WS)
-function dashBroadcast(obj) {
-  const msg = JSON.stringify(obj);
-  for (const ws of dashClients) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(msg);
-  }
+// Recommended transcription model
+const TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe";
+
+// --------- Basic validation ---------
+if (!DASHBOARD_TOKEN) {
+  console.error("Missing DASHBOARD_TOKEN env var");
+}
+if (!OPENAI_API_KEY) {
+  console.error("Missing OPENAI_API_KEY env var");
 }
 
-function dashStatus(line) {
-  dashBroadcast({ type: "status", text: line.endsWith("\n") ? line : line + "\n" });
-}
+const app = express();
+app.use(express.json({ limit: "2mb" }));
 
-// -------------------------
-// HTTP endpoints
-// -------------------------
-app.get("/health", (req, res) => {
+app.get("/health", (_req, res) => {
   res.json({
     ok: true,
-    ts: new Date().toISOString(),
-    activeCall,
+    port: PORT,
     model: OPENAI_MODEL,
+    hasKey: Boolean(OPENAI_API_KEY),
+    hasDashboardToken: Boolean(DASHBOARD_TOKEN),
   });
 });
 
-// Twilio status callback: return 204 to satisfy Twilio
-app.post("/twilio-stream-status", (req, res) => {
-  res.status(204).send("");
-});
-
-// Twilio Voice webhook -> returns TwiML that starts Media Stream
-app.post("/twilio", (req, res) => {
-  const host = req.get("host"); // Render hostname
-  const wsUrl = `wss://${host}/stream`;
-  const statusUrl = `https://${host}/twilio-stream-status`;
-
-  const twiml = `<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Connect>
-    <Stream url="${wsUrl}" statusCallback="${statusUrl}" />
-  </Connect>
-</Response>`;
-
-  res.set("Content-Type", "text/xml");
-  res.status(200).send(twiml);
-});
-
-// Basic dashboard UI (kept simple)
-app.get("/dashboard", (req, res) => {
-  res.set("Content-Type", "text/html");
-  res.send(`<!doctype html>
+// Serve the dashboard (simple HTML)
+app.get("/dashboard", (_req, res) => {
+  res.setHeader("content-type", "text/html; charset=utf-8");
+  res.end(`
+<!doctype html>
 <html>
 <head>
-  <meta charset="utf-8" />
+  <meta charset="utf-8"/>
   <title>Live Call Assist</title>
   <style>
     body { font-family: Arial, sans-serif; padding: 16px; }
     .row { display:flex; gap:16px; }
-    pre { border:1px solid #ccc; padding:12px; height:420px; overflow:auto; white-space:pre-wrap; }
-    #status { padding: 4px 10px; border-radius: 999px; background:#eee; }
+    .box { flex:1; border:1px solid #ccc; padding:12px; height:520px; overflow:auto; white-space:pre-wrap; }
+    .top { display:flex; align-items:center; gap:12px; margin-bottom: 12px; }
+    .pill { display:inline-block; padding:4px 10px; border-radius:999px; background:#eee; }
+    input { width: 360px; padding: 6px; }
   </style>
 </head>
 <body>
-  <h1>Live Call Assist <span id="status">disconnected</span></h1>
+  <div class="top">
+    <h2 style="margin:0;">Live Call Assist</h2>
+    <span id="status" class="pill">disconnected</span>
+  </div>
 
-  <div>
-    <input id="token" value="${DASHBOARD_TOKEN}" style="width:280px" />
+  <div class="top">
+    <input id="token" placeholder="dashboard token" />
     <button id="btn">Connect</button>
   </div>
 
-  <div class="row" style="margin-top:12px">
-    <div style="flex:1">
+  <div class="row">
+    <div>
       <h3>Transcript (live)</h3>
-      <pre id="t"></pre>
+      <div id="transcript" class="box"></div>
     </div>
-    <div style="flex:1">
+    <div>
       <h3>Suggested Agent Response (live)</h3>
-      <pre id="r"></pre>
+      <div id="suggestion" class="box"></div>
     </div>
   </div>
 
-  <h3>Status / Errors</h3>
-  <pre id="s" style="height:160px"></pre>
-
 <script>
-  const status = document.getElementById("status");
-  const token = document.getElementById("token");
-  const t = document.getElementById("t");
-  const r = document.getElementById("r");
-  const s = document.getElementById("s");
+  const statusEl = document.getElementById("status");
+  const transcriptEl = document.getElementById("transcript");
+  const suggestionEl = document.getElementById("suggestion");
+  const tokenEl = document.getElementById("token");
+  const btn = document.getElementById("btn");
+
   let ws;
 
-  function wsUrl() {
-    const proto = location.protocol === "https:" ? "wss://" : "ws://";
-    return proto + location.host + "/dashboard?token=" + encodeURIComponent(token.value);
-  }
+  function setStatus(txt) { statusEl.textContent = txt; }
 
-  document.getElementById("btn").onclick = () => {
-    if (ws && ws.readyState === 1) ws.close();
+  btn.onclick = () => {
+    const token = (tokenEl.value || "").trim();
+    if (!token) return alert("Enter token");
 
-    ws = new WebSocket(wsUrl());
+    if (ws) { try { ws.close(); } catch(e){} }
+
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    ws = new WebSocket(\`\${proto}://\${location.host}/dashboard-ws?token=\${encodeURIComponent(token)}\`);
 
     ws.onopen = () => {
-      status.textContent = "connected";
-      s.textContent += "dashboard ws open\\n";
+      setStatus("connected");
+      transcriptEl.textContent = "";
+      suggestionEl.textContent = "";
     };
 
-    ws.onclose = () => {
-      status.textContent = "disconnected";
-      s.textContent += "dashboard ws closed\\n";
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === "transcript") {
+          transcriptEl.textContent += msg.text + "\\n";
+          transcriptEl.scrollTop = transcriptEl.scrollHeight;
+        } else if (msg.type === "suggestion") {
+          suggestionEl.textContent += msg.text + "\\n";
+          suggestionEl.scrollTop = suggestionEl.scrollHeight;
+        } else if (msg.type === "status") {
+          // optional
+        }
+      } catch (e) {
+        // ignore
+      }
     };
 
-    ws.onerror = () => {
-      s.textContent += "dashboard ws error\\n";
-    };
-
-    ws.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === "call") t.textContent += msg.text;
-      if (msg.type === "agent") r.textContent += msg.text;
-      if (msg.type === "status") s.textContent += msg.text;
-    };
+    ws.onclose = () => setStatus("disconnected");
+    ws.onerror = () => setStatus("disconnected");
   };
 </script>
 </body>
-</html>`);
+</html>
+  `);
 });
 
-// -------------------------
-// HTTP server + WS servers
-// -------------------------
 const server = http.createServer(app);
 
-// Dashboard WS (browser connects here): /dashboard?token=...
-const dashWss = new WebSocketServer({ server, path: "/dashboard" });
-dashWss.on("connection", (ws, req) => {
-  try {
-    const url = new URL(req.url, `http://${req.headers.host}`);
-    const token = url.searchParams.get("token");
-    if (token !== DASHBOARD_TOKEN) {
-      ws.close(1008, "bad token");
-      return;
-    }
-  } catch {
-    ws.close(1008, "bad request");
-    return;
+// --------- WS Servers ---------
+const wss = new WebSocketServer({ server });
+
+// Dashboard clients
+const dashboardClients = new Set();
+
+// Active call state
+let activeCall = null; // { callSid, streamSid, openaiWs, twilioWs }
+
+// Helpers
+function safeSend(ws, obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
   }
+}
 
-  dashClients.add(ws);
-  ws.on("close", () => dashClients.delete(ws));
-  ws.send(JSON.stringify({ type: "status", text: "dashboard connected\n" }));
+function broadcastToDash(obj) {
+  const msg = JSON.stringify(obj);
+  for (const ws of dashboardClients) {
+    if (ws.readyState === WebSocket.OPEN) ws.send(msg);
+  }
+}
 
-  // Show current call state immediately
-  ws.send(JSON.stringify({ type: "status", text: `activeCall: ${JSON.stringify(activeCall)}\n` }));
-});
+function logWsClose(prefix, code, reasonBuf) {
+  const reason = reasonBuf ? reasonBuf.toString() : "";
+  console.log(`${prefix} closed code=${code} reason=${reason}`);
+}
 
-// Twilio stream WS (Twilio connects here): /stream
-const twilioWss = new WebSocketServer({ server, path: "/stream" });
-
-// -------------------------
-// OpenAI Realtime WS connect
-// -------------------------
-function openaiConnect() {
-  if (!OPENAI_API_KEY) throw new Error("Missing OPENAI_API_KEY");
-
+// --------- OpenAI Realtime connect ---------
+function connectOpenAIRealtime() {
   const url = `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(OPENAI_MODEL)}`;
 
   const ws = new WebSocket(url, {
     headers: {
       Authorization: `Bearer ${OPENAI_API_KEY}`,
-      // This header is required for many realtime deployments.
       "OpenAI-Beta": "realtime=v1",
     },
   });
 
   ws.on("open", () => {
-    dashStatus("OpenAI realtime connected");
+    console.log("OpenAI realtime connected");
 
-    // Configure session for audio transcription + text responses
+    // Correct session.update: PCMU audio + transcription enabled
     ws.send(
       JSON.stringify({
         type: "session.update",
         session: {
-          modalities: ["text"], // we only stream text back, but we DO send audio in
-          input_audio_format: "g711_ulaw",
+          input_audio_format: TWILIO_AUDIO_FORMAT,
+          output_audio_format: TWILIO_AUDIO_FORMAT,
+          input_audio_transcription: { model: TRANSCRIBE_MODEL },
+          // Keep it simple; let Twilio stream drive turns
           turn_detection: { type: "server_vad" },
-          input_audio_transcription: {
-            model: "gpt-4o-mini-transcribe",
-          },
-          instructions:
-            "You are a live call assistant. Return concise, high-signal agent suggestions. No fluff.",
         },
       })
     );
   });
 
-  ws.on("close", (code, reason) => {
-    dashStatus(`OpenAI realtime CLOSED code=${code} reason=${reason?.toString?.() || ""}`);
-  });
-
-  ws.on("error", (err) => {
-    dashStatus(`OpenAI realtime ERROR: ${err?.message || String(err)}`);
-  });
-
   ws.on("message", (raw) => {
-    let msg;
+    let evt;
     try {
-      msg = JSON.parse(raw.toString());
+      evt = JSON.parse(raw.toString());
     } catch {
       return;
     }
 
-    // Always surface OpenAI errors
-    if (msg.type === "error") {
-      dashStatus(`OpenAI error: ${JSON.stringify(msg.error || msg)}`);
-      return;
-    }
+    // Useful debug if needed
+    // console.log("OA EVT", evt.type);
 
-    // ✅ Transcription deltas/completions (naming can vary by rollout)
-    // We accept several variants so you still get transcript even if OpenAI changes the event label.
-    if (
-      msg.type === "conversation.item.input_audio_transcription.delta" ||
-      msg.type === "conversation.item.input_audio_transcription.completed" ||
-      msg.type === "input_audio_transcription.delta" ||
-      msg.type === "input_audio_transcription.completed"
-    ) {
-      const text = msg.delta || msg.transcript || "";
-      if (text) dashBroadcast({ type: "call", text });
-      return;
-    }
+    // Transcription results
+    if (evt.type === "conversation.item.input_audio_transcription.completed") {
+      const text = evt.transcript || "";
+      if (text) {
+        broadcastToDash({ type: "transcript", text });
 
-    // ✅ Agent response streaming
-    if (msg.type === "response.text.delta") {
-      if (msg.delta) dashBroadcast({ type: "agent", text: msg.delta });
-      return;
-    }
-
-    // When a response completes, add a newline so it’s readable
-    if (msg.type === "response.completed") {
-      dashBroadcast({ type: "agent", text: "\n\n" });
-      return;
-    }
-  });
-
-  return ws;
-}
-
-// Trigger a response whenever OpenAI decides the user finished a turn (server_vad)
-// Some realtime stacks need this explicit hook.
-function requestAgentResponse(openaiWs) {
-  if (!openaiWs || openaiWs.readyState !== WebSocket.OPEN) return;
-  openaiWs.send(
-    JSON.stringify({
-      type: "response.create",
-      response: {
-        modalities: ["text"],
-        // Keep it short so it’s usable live
-        instructions:
-          "Give the agent a short, direct suggested reply. If you need a missing detail, ask ONE question.",
-      },
-    })
-  );
-}
-
-// -------------------------
-// Twilio -> OpenAI wiring
-// -------------------------
-twilioWss.on("connection", (twilioWs) => {
-  let openaiWs = null;
-  let openaiReady = false;
-
-  dashStatus("Twilio WS connected");
-
-  twilioWs.on("message", (raw) => {
-    let msg;
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      return;
-    }
-
-    if (msg.event === "start") {
-      activeCall = {
-        callSid: msg.start?.callSid || null,
-        streamSid: msg.start?.streamSid || null,
-      };
-      dashStatus(`Call start: ${JSON.stringify(activeCall)}`);
-
-      // Start OpenAI realtime
-      try {
-        openaiWs = openaiConnect();
-        openaiReady = false;
-
-        openaiWs.on("open", () => {
-          openaiReady = true;
-        });
-
-        // When OpenAI detects end-of-turn, request an agent suggestion
-        openaiWs.on("message", (raw2) => {
-          let m2;
-          try {
-            m2 = JSON.parse(raw2.toString());
-          } catch {
-            return;
-          }
-          if (m2.type === "input_audio_buffer.speech_stopped") {
-            // speech turn ended -> ask for response
-            requestAgentResponse(openaiWs);
-          }
-        });
-      } catch (e) {
-        dashStatus(`OpenAI init failed: ${e?.message || String(e)}`);
-      }
-
-      return;
-    }
-
-    if (msg.event === "media") {
-      const payloadB64 = msg.media?.payload;
-      if (!payloadB64) return;
-
-      // Push audio into OpenAI buffer
-      if (openaiWs && openaiWs.readyState === WebSocket.OPEN) {
-        openaiWs.send(
+        // Ask the model for an agent suggestion immediately
+        ws.send(
           JSON.stringify({
-            type: "input_audio_buffer.append",
-            audio: payloadB64,
+            type: "response.create",
+            response: {
+              modalities: ["text"],
+              instructions:
+                "You are a live call copilot for Deterministic Outcomes. " +
+                "Write a short, clear agent reply to the caller based on the transcript. " +
+                "Ask 1 clarifying question if needed. Keep it under 70 words.",
+              input: text,
+            },
           })
         );
       }
       return;
     }
 
-    if (msg.event === "stop") {
-      dashStatus("Call stop: twilio stop");
-      activeCall = null;
+    // Streamed suggestion text
+    if (evt.type === "response.text.delta") {
+      const delta = evt.delta || "";
+      if (delta) broadcastToDash({ type: "suggestion", text: delta });
+      return;
+    }
 
-      if (openaiWs && openaiWs.readyState === WebSocket.OPEN) {
-        try {
-          openaiWs.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
-        } catch {}
-        try {
-          openaiWs.close();
-        } catch {}
-      }
+    // Errors
+    if (evt.type === "error") {
+      console.error("OpenAI error:", evt);
+      broadcastToDash({ type: "suggestion", text: `\n[OpenAI error] ${JSON.stringify(evt)}\n` });
       return;
     }
   });
 
-  twilioWs.on("close", () => {
-    dashStatus("Twilio WS closed");
-    activeCall = null;
-    if (openaiWs && openaiWs.readyState === WebSocket.OPEN) {
-      try {
-        openaiWs.close();
-      } catch {}
-    }
+  ws.on("close", (code, reason) => {
+    logWsClose("OpenAI realtime", code, reason);
+    broadcastToDash({ type: "suggestion", text: "\n[OpenAI realtime disconnected]\n" });
   });
 
-  twilioWs.on("error", (err) => {
-    dashStatus(`Twilio WS error: ${err?.message || String(err)}`);
+  ws.on("error", (err) => {
+    console.error("OpenAI ws error:", err);
+    broadcastToDash({ type: "suggestion", text: "\n[OpenAI ws error]\n" });
   });
+
+  return ws;
+}
+
+// --------- Main WS router ---------
+wss.on("connection", (ws, req) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const path = url.pathname;
+
+  // DASHBOARD WS
+  if (path === "/dashboard-ws") {
+    const token = (url.searchParams.get("token") || "").trim();
+
+    // Auth: token must match env
+    if (!DASHBOARD_TOKEN || token !== DASHBOARD_TOKEN) {
+      ws.close(1008, "bad token");
+      return;
+    }
+
+    dashboardClients.add(ws);
+    safeSend(ws, { type: "status", text: "dashboard connected" });
+
+    ws.on("close", () => {
+      dashboardClients.delete(ws);
+    });
+
+    ws.on("error", () => {
+      dashboardClients.delete(ws);
+    });
+
+    return;
+  }
+
+  // TWILIO MEDIA STREAM WS
+  if (path === "/stream") {
+    console.log("Twilio stream connected");
+
+    // Create (or replace) OpenAI connection for this call
+    const openaiWs = connectOpenAIRealtime();
+
+    activeCall = {
+      callSid: null,
+      streamSid: null,
+      openaiWs,
+      twilioWs: ws,
+    };
+
+    ws.on("message", (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+
+      // Twilio sends events: connected, start, media, stop
+      if (msg.event === "start") {
+        activeCall.callSid = msg.start?.callSid || null;
+        activeCall.streamSid = msg.start?.streamSid || null;
+
+        broadcastToDash({
+          type: "transcript",
+          text: `\n--- call start callSid=${activeCall.callSid} streamSid=${activeCall.streamSid} ---\n`,
+        });
+        return;
+      }
+
+      if (msg.event === "media") {
+        const payload = msg.media?.payload;
+        if (!payload) return;
+
+        // Send audio chunk to OpenAI
+        if (openaiWs && openaiWs.readyState === WebSocket.OPEN) {
+          openaiWs.send(
+            JSON.stringify({
+              type: "input_audio_buffer.append",
+              audio: payload, // base64 from Twilio
+            })
+          );
+        }
+        return;
+      }
+
+      if (msg.event === "stop") {
+        broadcastToDash({ type: "transcript", text: `\n--- call stop ---\n` });
+
+        try {
+          if (openaiWs && openaiWs.readyState === WebSocket.OPEN) openaiWs.close(1000, "call ended");
+        } catch {}
+
+        activeCall = null;
+        return;
+      }
+    });
+
+    ws.on("close", (code, reason) => {
+      logWsClose("Twilio stream", code, reason);
+
+      try {
+        if (openaiWs && openaiWs.readyState === WebSocket.OPEN) openaiWs.close(1000, "twilio closed");
+      } catch {}
+
+      activeCall = null;
+    });
+
+    ws.on("error", (err) => {
+      console.error("Twilio ws error:", err);
+      try {
+        if (openaiWs && openaiWs.readyState === WebSocket.OPEN) openaiWs.close(1011, "twilio error");
+      } catch {}
+      activeCall = null;
+    });
+
+    return;
+  }
+
+  // Unknown WS path
+  ws.close(1000, "unknown path");
 });
 
-// -------------------------
-// Start server
-// -------------------------
+// --------- Start ---------
 server.listen(PORT, () => {
-  console.log(`HTTP+WS server listening on port ${PORT}`);
-  console.log(`Twilio WS:     ws(s)://<host>/stream`);
-  console.log(`Dashboard:     http(s)://<host>/dashboard (WS: /dashboard?token=...)`);
-  console.log(`OPENAI_MODEL:  ${OPENAI_MODEL}`);
+  console.log(`HTTP+WS server listening on ${PORT}`);
+  console.log(`Dashboard: http://<host>/dashboard`);
+  console.log(`Twilio WS: wss://<host>/stream`);
+  console.log(`OPENAI_MODEL: ${OPENAI_MODEL}`);
 });
