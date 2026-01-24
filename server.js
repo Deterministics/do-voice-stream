@@ -10,7 +10,7 @@ import { parse as parseUrl } from "url";
 // -------------------- ENV --------------------
 const PORT = Number(process.env.PORT || 10000);
 
-// Dashboard auth token (optional). If set, dashboard page will auto-use it.
+// Dashboard auth token (optional). If set, dashboard-ws requires token.
 const DASHBOARD_TOKEN = (process.env.DASHBOARD_TOKEN || "").trim();
 
 // OpenAI
@@ -20,19 +20,18 @@ const OPENAI_MODEL = (process.env.OPENAI_MODEL || "gpt-realtime-2025-08-25").tri
 // Twilio Media Streams default: G.711 μ-law @ 8k
 const INPUT_AUDIO_FORMAT = "g711_ulaw";
 
-// Commit guard: OpenAI requires >= ~100ms buffered audio.
-// For 8kHz 8-bit audio => 800 bytes ~= 100ms
+// OpenAI requires >= ~100ms buffered audio to commit.
+// 8kHz * 0.1s = 800 samples; ulaw is 1 byte/sample => 800 bytes
 const MIN_COMMIT_BYTES = 800;
 
-// -------------------- BOOT LOGS --------------------
-console.log("BOOT: do-voice-stream (ESM)");
+// -------------------- BOOT --------------------
+console.log("BOOT_BANNER=DO_VOICE_STREAM_v3_COMMIT_GUARD");
 console.log("PORT:", PORT);
 console.log("OPENAI_MODEL:", OPENAI_MODEL);
 console.log("Health:", "/health");
 console.log("Dashboard:", "/dashboard");
 console.log("Twilio WS:", "/stream");
-if (!OPENAI_API_KEY) console.warn("[WARN] OPENAI_API_KEY is missing (OpenAI WS will fail).");
-if (!DASHBOARD_TOKEN) console.warn("[WARN] DASHBOARD_TOKEN is missing (dashboard auth disabled).");
+if (!OPENAI_API_KEY) console.warn("[WARN] OPENAI_API_KEY missing (OpenAI WS will fail).");
 
 // -------------------- DASHBOARD CLIENTS --------------------
 const dashboardClients = new Set();
@@ -57,7 +56,6 @@ function nowTs() {
 }
 
 function b64DecodedByteLen(b64) {
-  // robust enough for Twilio payload sizes
   try {
     return Buffer.from(b64, "base64").length;
   } catch {
@@ -69,14 +67,12 @@ function b64DecodedByteLen(b64) {
 const server = http.createServer((req, res) => {
   const u = parseUrl(req.url || "", true);
 
-  // Health
   if (u.pathname === "/" || u.pathname === "/health") {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, service: "do-voice-stream", ts: nowTs() }));
     return;
   }
 
-  // Dashboard UI
   if (u.pathname === "/dashboard" || u.pathname === "/dashboard/") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(getDashboardHtml({ injectedToken: DASHBOARD_TOKEN }));
@@ -87,7 +83,7 @@ const server = http.createServer((req, res) => {
   res.end("not found");
 });
 
-// -------------------- WS SERVERS (noServer) --------------------
+// -------------------- WS SERVERS --------------------
 const wssDashboard = new WebSocketServer({ noServer: true });
 const wssTwilio = new WebSocketServer({ noServer: true });
 
@@ -95,7 +91,6 @@ const wssTwilio = new WebSocketServer({ noServer: true });
 server.on("upgrade", (req, socket, head) => {
   const u = parseUrl(req.url || "", true);
 
-  // Dashboard WS (browser -> server)
   if (u.pathname === "/dashboard-ws") {
     if (DASHBOARD_TOKEN) {
       const token = String(u.query.token || "");
@@ -110,7 +105,6 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
-  // Twilio Media Stream WS
   if (u.pathname === "/stream") {
     wssTwilio.handleUpgrade(req, socket, head, (ws) => {
       wssTwilio.emit("connection", ws);
@@ -138,10 +132,14 @@ wssTwilio.on("connection", (twilioWs) => {
   let openaiWs = null;
   let openaiReady = false;
 
-  // Track how much audio we have appended since last commit
+  // bytes appended since last commit
   let audioBytesInBuffer = 0;
 
-  // prevent rapid double commits
+  // OpenAI can say speech stopped even when we have basically nothing.
+  // We'll mark "turn ended", then a timer decides whether commit is legal.
+  let pendingTurnEnd = false;
+
+  // prevent any accidental double-commit
   let commitInFlight = false;
 
   function openaiSend(obj) {
@@ -154,36 +152,46 @@ wssTwilio.on("connection", (twilioWs) => {
     return audioBytesInBuffer >= MIN_COMMIT_BYTES && !commitInFlight;
   }
 
-  function doCommitAndRequestResponse(reason) {
-    if (!canCommit()) {
-      // Useful for debugging but keep it light
-      broadcastToDashboards({
-        type: "debug",
-        message: `skip_commit (${reason}) bytes=${audioBytesInBuffer}`,
-        ts: nowTs(),
-      });
-      return;
-    }
+  function commitAndRequestResponse(trigger) {
+    if (!canCommit()) return;
 
     commitInFlight = true;
+
+    // DEBUG proof in logs
+    console.log(`[COMMIT] trigger=${trigger} bytes=${audioBytesInBuffer}`);
 
     openaiSend({ type: "input_audio_buffer.commit" });
     openaiSend({
       type: "response.create",
-      response: {
-        modalities: ["text"],
-        max_output_tokens: 220,
-      },
+      response: { modalities: ["text"], max_output_tokens: 240 },
     });
 
-    // Reset local counter immediately; any subsequent audio goes into the next turn
+    // reset buffer counter for next turn
     audioBytesInBuffer = 0;
+    pendingTurnEnd = false;
 
-    // Release commit lock shortly after to avoid spam
+    // unlock shortly after
     setTimeout(() => {
       commitInFlight = false;
-    }, 150);
+    }, 200);
   }
+
+  // Timer: if we saw speech_stopped, only commit if bytes >= threshold.
+  // If bytes are too small, drop the commit attempt (no error spam).
+  const turnTimer = setInterval(() => {
+    if (!openaiReady) return;
+    if (!pendingTurnEnd) return;
+
+    if (canCommit()) {
+      commitAndRequestResponse("timer_after_speech_stopped");
+      return;
+    }
+
+    // If speech ended but we don't have enough audio, DO NOT COMMIT.
+    // Clear pending flag so we don't spin forever.
+    console.log(`[SKIP_COMMIT] bytes=${audioBytesInBuffer} (<${MIN_COMMIT_BYTES})`);
+    pendingTurnEnd = false;
+  }, 120);
 
   function connectOpenAI() {
     if (!OPENAI_API_KEY) {
@@ -215,7 +223,7 @@ wssTwilio.on("connection", (twilioWs) => {
           input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
           instructions:
             "You are a live call copilot. Provide short, actionable suggested replies for the human agent. " +
-            "Do not mention system messages. If you need info, ask one tight question.",
+            "Do not mention system messages. Ask one tight question only if required.",
         },
       });
     });
@@ -234,9 +242,17 @@ wssTwilio.on("connection", (twilioWs) => {
         return;
       }
 
-      // Speech ended -> commit ONLY if we have enough audio buffered
+      // Mark end-of-turn; commit happens ONLY via timer+threshold.
       if (msg.type === "input_audio_buffer.speech_stopped") {
-        doCommitAndRequestResponse("speech_stopped");
+        pendingTurnEnd = true;
+        console.log(`[VAD] speech_stopped bytes=${audioBytesInBuffer}`);
+        return;
+      }
+
+      if (msg.type === "input_audio_buffer.speech_started") {
+        // optional: clear pending end when new speech begins
+        pendingTurnEnd = false;
+        console.log("[VAD] speech_started");
         return;
       }
 
@@ -250,12 +266,14 @@ wssTwilio.on("connection", (twilioWs) => {
           ts: nowTs(),
         });
 
-        // If OpenAI says commit empty, unlock and keep going
+        // If OpenAI complains about commit empty, that means some commit happened.
+        // With this file, commits only happen via commitAndRequestResponse() with logging.
         if (msg.error?.code === "input_audio_buffer_commit_empty") {
           commitInFlight = false;
+          pendingTurnEnd = false;
           audioBytesInBuffer = 0;
+          console.warn("[OpenAI] commit_empty -> reset local state");
         }
-
         return;
       }
     });
@@ -264,13 +282,7 @@ wssTwilio.on("connection", (twilioWs) => {
       openaiReady = false;
       const r = reason?.toString?.() || "";
       console.warn("[OpenAI] closed", code, r);
-      broadcastToDashboards({
-        type: "openai_status",
-        status: "closed",
-        code,
-        reason: r,
-        ts: nowTs(),
-      });
+      broadcastToDashboards({ type: "openai_status", status: "closed", code, reason: r, ts: nowTs() });
     });
 
     openaiWs.on("error", (err) => {
@@ -294,35 +306,35 @@ wssTwilio.on("connection", (twilioWs) => {
 
     if (msg.event === "start") {
       audioBytesInBuffer = 0;
+      pendingTurnEnd = false;
       commitInFlight = false;
-      broadcastToDashboards({
-        type: "twilio_status",
-        status: "start",
-        streamSid: msg.start?.streamSid,
-        ts: nowTs(),
-      });
+      console.log("[Twilio] start", msg.start?.streamSid || "");
+      broadcastToDashboards({ type: "twilio_status", status: "start", streamSid: msg.start?.streamSid, ts: nowTs() });
       return;
     }
 
     if (msg.event === "media") {
       const payload = msg.media?.payload || "";
-      if (openaiReady && payload) {
-        // Track decoded bytes (important for commit threshold)
-        audioBytesInBuffer += b64DecodedByteLen(payload);
+      if (!payload) return;
 
-        openaiSend({
-          type: "input_audio_buffer.append",
-          audio: payload,
-        });
+      // Count bytes no matter what; used for debug + commit threshold
+      const bytes = b64DecodedByteLen(payload);
+      audioBytesInBuffer += bytes;
+
+      // Only append if OpenAI ready
+      if (openaiReady) {
+        openaiSend({ type: "input_audio_buffer.append", audio: payload });
       }
+
       return;
     }
 
     if (msg.event === "stop") {
+      console.log("[Twilio] stop");
       broadcastToDashboards({ type: "twilio_status", status: "stop", ts: nowTs() });
 
-      // Optional: if the caller hung up mid-utterance, attempt one final commit if enough audio exists.
-      doCommitAndRequestResponse("twilio_stop");
+      // IMPORTANT: Do NOT do a final commit here.
+      // It’s the #1 way to trigger commit_empty at hangup.
 
       try {
         openaiWs?.close();
@@ -334,6 +346,7 @@ wssTwilio.on("connection", (twilioWs) => {
   twilioWs.on("close", () => {
     console.log("[Twilio] stream closed");
     broadcastToDashboards({ type: "twilio_status", status: "closed", ts: nowTs() });
+    clearInterval(turnTimer);
     try {
       openaiWs?.close();
     } catch {}
@@ -341,12 +354,8 @@ wssTwilio.on("connection", (twilioWs) => {
 
   twilioWs.on("error", (err) => {
     console.error("[Twilio] ws error:", err?.message || err);
-    broadcastToDashboards({
-      type: "twilio_status",
-      status: "error",
-      message: String(err?.message || err),
-      ts: nowTs(),
-    });
+    broadcastToDashboards({ type: "twilio_status", status: "error", message: String(err?.message || err), ts: nowTs() });
+    clearInterval(turnTimer);
     try {
       openaiWs?.close();
     } catch {}
@@ -408,7 +417,6 @@ function getDashboardHtml({ injectedToken }) {
     if (INJECTED_TOKEN) {
       return base + "?token=" + encodeURIComponent(INJECTED_TOKEN);
     }
-
     return base + (location.search || "");
   }
 
@@ -446,13 +454,8 @@ function getDashboardHtml({ injectedToken }) {
         agentEl.scrollTop = agentEl.scrollHeight;
       }
 
-      if (msg.type === "openai_status") {
-        setStatus("openai: " + msg.status);
-      }
-
-      if (msg.type === "twilio_status") {
-        setStatus("twilio: " + msg.status);
-      }
+      if (msg.type === "openai_status") setStatus("openai: " + msg.status);
+      if (msg.type === "twilio_status") setStatus("twilio: " + msg.status);
     };
   }
 
