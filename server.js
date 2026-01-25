@@ -58,7 +58,6 @@ function logServer(line) {
 app.get("/health", (req, res) => res.status(200).send("ok"));
 
 app.get("/dashboard", (req, res) => {
-  // IMPORTANT: Keep original dashboard ws path: /dashboard-ws?token=...
   const html = `<!doctype html>
 <html>
 <head>
@@ -165,6 +164,14 @@ app.get("/dashboard", (req, res) => {
         return;
       }
 
+      if (msg.type === "suggestion_chunk") {
+        // NEW: show responses with a separator so you can see them even with many tiny transcript segments
+        if (suggestionEl.value) suggestionEl.value += "\\n\\n---\\n\\n";
+        suggestionEl.value += msg.text;
+        suggestionEl.scrollTop = suggestionEl.scrollHeight;
+        return;
+      }
+
       if (msg.type === "suggestion") {
         suggestionEl.value += msg.text;
         suggestionEl.scrollTop = suggestionEl.scrollHeight;
@@ -212,14 +219,17 @@ function connectOpenAIRealtime() {
   let lastTranscript = "";
   let lastCreateAt = 0;
 
-  const emitSuggestion = (text) => {
+  const emitSuggestionDelta = (text) => {
     if (!text) return;
     broadcast({ type: "suggestion", text });
   };
 
-  const extractTextFromOutput = (outputArr) => {
-    // output: [{type:"message", content:[{type:"output_text", text:"..."}]}] (common)
-    // also sometimes: content items use fields like "text" / "transcript"
+  const emitSuggestionChunk = (text) => {
+    if (!text) return;
+    broadcast({ type: "suggestion_chunk", text });
+  };
+
+  function extractTextFromOutput(outputArr) {
     let out = "";
     if (!Array.isArray(outputArr)) return out;
 
@@ -236,29 +246,79 @@ function connectOpenAIRealtime() {
         if (t) out += t;
       }
     }
-    return out;
-  };
+    return out.trim();
+  }
+
+  // HARD fallback: search the whole response.done payload for plausible text fields.
+  function deepFindText(root, maxChars = 2000) {
+    const preferredKeys = new Set(["text", "output_text", "transcript", "delta"]);
+    const seen = new Set();
+    const queue = [root];
+    let result = "";
+
+    while (queue.length && result.length < maxChars) {
+      const cur = queue.shift();
+      if (!cur || typeof cur !== "object") continue;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+
+      if (Array.isArray(cur)) {
+        for (const v of cur) queue.push(v);
+        continue;
+      }
+
+      // First pass: preferred keys
+      for (const k of Object.keys(cur)) {
+        if (!preferredKeys.has(k)) continue;
+        const v = cur[k];
+        if (typeof v === "string" && v.trim()) {
+          result += (result ? "\n" : "") + v.trim();
+          if (result.length >= maxChars) return result.slice(0, maxChars);
+        } else if (v && typeof v === "object") {
+          queue.push(v);
+        }
+      }
+
+      // Second pass: everything else
+      for (const k of Object.keys(cur)) {
+        if (preferredKeys.has(k)) continue;
+        const v = cur[k];
+        if (typeof v === "string" && v.trim()) {
+          // Avoid grabbing huge JSON-y strings; still allow normal text
+          const s = v.trim();
+          if (s.length <= 800) {
+            result += (result ? "\n" : "") + s;
+            if (result.length >= maxChars) return result.slice(0, maxChars);
+          }
+        } else if (v && typeof v === "object") {
+          queue.push(v);
+        }
+      }
+    }
+
+    return result.slice(0, maxChars).trim();
+  }
 
   ws.on("open", () => {
     globalState.openaiConnected = true;
     sendStatus();
     logServer(`[OpenAI] connected (${OPENAI_MODEL})`);
 
-    const sessionUpdate = {
-      type: "session.update",
-      session: {
-        modalities: ["text"],
-        input_audio_format: "g711_ulaw",
-        temperature: 0.7,
-        turn_detection: { type: "server_vad" },
-        input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
-        instructions:
-          "You are a call-coach. Produce concise suggested replies for the agent. " +
-          "Do not mention you are an AI. Ask one clarifying question when needed.",
-      },
-    };
-
-    ws.send(JSON.stringify(sessionUpdate));
+    ws.send(
+      JSON.stringify({
+        type: "session.update",
+        session: {
+          modalities: ["text"],
+          input_audio_format: "g711_ulaw",
+          temperature: 0.7,
+          turn_detection: { type: "server_vad" },
+          input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
+          instructions:
+            "You are a call-coach. Produce concise suggested replies for the agent. " +
+            "Do not mention you are an AI. Ask one clarifying question when needed.",
+        },
+      })
+    );
   });
 
   ws.on("close", (code, reason) => {
@@ -281,7 +341,7 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // ALWAYS trace response events to Render logs so we stop guessing.
+    // Trace response lifecycle to Render logs
     if (typeof msg.type === "string" && (msg.type.startsWith("response.") || msg.type === "error")) {
       console.log("[OpenAI evt]", msg.type);
     }
@@ -298,7 +358,7 @@ function connectOpenAIRealtime() {
       logServer("[OpenAI] force reset applied (response.cancel + gate reset)");
     }
 
-    // Error handling
+    // Errors
     if (msg.type === "error") {
       const text = msg.error?.message || JSON.stringify(msg);
       broadcast({ type: "openai_error", text });
@@ -312,13 +372,17 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // Trigger on transcription completion (this is already working)
+    // Transcription completed (works)
     if (msg.type === "conversation.item.input_audio_transcription.completed") {
       const text = (msg.transcript || "").trim();
       if (!text) return;
 
       broadcast({ type: "transcript", text });
-      broadcast({ type: "suggestion_reset" });
+
+      // IMPORTANT CHANGE:
+      // DO NOT clear suggestion box on every tiny transcript segment.
+      // It will wipe before you see anything.
+      // We only clear on call start / force reset.
 
       const now = Date.now();
       const isSame = text === lastTranscript;
@@ -331,7 +395,6 @@ function connectOpenAIRealtime() {
       responseInFlight = true;
       lastCreateAt = now;
 
-      // IMPORTANT: add user message item then create response
       try {
         ws.send(
           JSON.stringify({
@@ -368,12 +431,11 @@ function connectOpenAIRealtime() {
         logServer("[OpenAI] response.create FAILED: " + (e?.message || e));
         responseInFlight = false;
       }
+
       return;
     }
 
-    // -------- SUGGESTION EXTRACTION (ROBUST) --------
-
-    // 1) If we get streaming deltas, use them
+    // Streaming deltas (if any)
     if (
       msg.type === "response.output_text.delta" ||
       msg.type === "response.text.delta" ||
@@ -387,26 +449,41 @@ function connectOpenAIRealtime() {
         (typeof msg?.item?.content?.[0]?.text === "string" && msg.item.content[0].text) ||
         "";
 
-      if (delta) emitSuggestion(delta);
+      if (delta) emitSuggestionDelta(delta);
       return;
     }
 
-    // 2) Many sessions deliver text in the output item added event (not deltas)
+    // Sometimes full text is delivered as an output item
     if (msg.type === "response.output_item.added") {
       const full = extractTextFromOutput([msg.item]);
-      if (full) emitSuggestion(full);
+      if (full) {
+        emitSuggestionChunk(full);
+        logServer(`[OpenAI] extracted suggestion from output_item.added (${full.length} chars)`);
+      }
       return;
     }
 
-    // 3) Worst-case: text only appears in response.done as a full blob
+    // Terminal: response.done (your logs show this definitely happens)
     if (msg.type === "response.done") {
-      const full = extractTextFromOutput(msg.response?.output);
-      if (full) emitSuggestion(full);
+      let full = extractTextFromOutput(msg.response?.output);
+
+      if (!full) {
+        // Fallback scan entire payload
+        full = deepFindText(msg, 2000);
+      }
+
+      if (full) {
+        emitSuggestionChunk(full);
+        logServer(`[OpenAI] extracted suggestion from response.done (${full.length} chars)`);
+      } else {
+        // If this triggers, we STILL aren’t matching the payload shape; at least we’ll know.
+        logServer("[OpenAI] response.done had NO extractable text (payload shape mismatch)");
+      }
+
       responseInFlight = false;
       return;
     }
 
-    // Release gate on other terminal events
     if (msg.type === "response.completed" || msg.type === "response.cancelled" || msg.type === "response.failed") {
       responseInFlight = false;
       return;
@@ -422,7 +499,7 @@ function connectOpenAIRealtime() {
 server.on("upgrade", (req, socket, head) => {
   const { url } = req;
 
-  // DASHBOARD WS: support both old/new
+  // Support BOTH dashboard paths
   if (url.startsWith("/dashboard-ws") || url.startsWith("/dashboard/ws")) {
     const u = new URL(url, `http://${req.headers.host}`);
     const token = u.searchParams.get("token");
@@ -439,7 +516,6 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
-  // Twilio media stream
   if (url.startsWith("/stream")) {
     twilioWss.handleUpgrade(req, socket, head, (ws) => {
       twilioWss.emit("connection", ws, req);
@@ -455,6 +531,7 @@ server.on("upgrade", (req, socket, head) => {
 dashboardWss.on("connection", (ws) => {
   dashboardClients.add(ws);
   sendStatus();
+
   ws.on("close", () => {
     dashboardClients.delete(ws);
     sendStatus();
@@ -479,7 +556,7 @@ twilioWss.on("connection", (twilioWs) => {
 
     if (msg.event === "start") {
       logServer("[Twilio] --- call start ---");
-      broadcast({ type: "suggestion_reset" });
+      broadcast({ type: "suggestion_reset" }); // ONLY clear here
       return;
     }
 
