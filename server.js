@@ -97,7 +97,7 @@ app.get("/dashboard", (req, res) => {
       <textarea id="transcript" readonly></textarea>
     </div>
     <div class="card">
-      <h3>Suggested Agent Response (final-only)</h3>
+      <h3>Suggested Agent Response (live)</h3>
       <textarea id="suggestion" readonly></textarea>
     </div>
   </div>
@@ -164,7 +164,7 @@ app.get("/dashboard", (req, res) => {
         return;
       }
 
-      // FINAL-ONLY: overwrite with final suggestion
+      // FINAL-ONLY: overwrite box with the final suggestion (prevents flicker/duplicate stacking)
       if (msg.type === "suggestion_chunk") {
         suggestionEl.value = msg.text;
         suggestionEl.scrollTop = suggestionEl.scrollHeight;
@@ -208,23 +208,22 @@ function connectOpenAIRealtime() {
     },
   });
 
+  // Gate to prevent concurrent responses
   let responseInFlight = false;
-  let lastTranscript = "";
-  let lastCreateAt = 0;
 
-  // Debounced trigger after last utterance
+  // Debounce / timing
+  let lastCreateAt = 0;
+  let lastTranscript = "";
+
+  // Requested tuning: delay after last utterance (debounced)
   let pendingTranscript = null;
   let pendingTimer = null;
 
-  // Tune these:
-  const RESPONSE_DELAY_MS = 1200;      // delay after last transcript completion
-  const MIN_MS_AFTER_FINAL = 900;      // cooldown after a final suggestion (prevents immediate 2nd response)
-  const MIN_MS_BETWEEN_STARTS = 1200;  // minimum time between response starts
+  // Tune this. Start here.
+  const RESPONSE_DELAY_MS = 900; // try 650–1100ms range
+  const MIN_CREATE_GAP_MS = 450; // safety gap
 
-  let lastFinalAt = 0;
-  let lastStartAt = 0;
-
-  // Response identity tracking (final-only)
+  // Prevent duplicate final emits (some payloads can cause multiple "done-like" signals)
   let activeResponseId = null;
   let finalEmittedForActive = false;
 
@@ -245,6 +244,7 @@ function connectOpenAIRealtime() {
         const t =
           (typeof c?.text === "string" && c.text) ||
           (typeof c?.transcript === "string" && c.transcript) ||
+          (typeof c?.delta === "string" && c.delta) ||
           "";
         if (t) out += t;
       }
@@ -252,7 +252,7 @@ function connectOpenAIRealtime() {
     return out.trim();
   }
 
-  // Fallback scan entire payload for plausible text fields
+  // Fallback scan payload for plausible text
   function deepFindText(root, maxChars = 2000) {
     const preferredKeys = new Set(["text", "output_text", "transcript", "delta"]);
     const seen = new Set();
@@ -299,6 +299,76 @@ function connectOpenAIRealtime() {
     return result.slice(0, maxChars).trim();
   }
 
+  function clearPendingTimer() {
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+  }
+
+  function scheduleResponseCreate() {
+    clearPendingTimer();
+
+    pendingTimer = setTimeout(() => {
+      pendingTimer = null;
+
+      if (!pendingTranscript) return;
+      if (responseInFlight) return;
+
+      const now = Date.now();
+      if (now - lastCreateAt < MIN_CREATE_GAP_MS) return;
+
+      const text = pendingTranscript;
+      pendingTranscript = null;
+
+      responseInFlight = true;
+      lastCreateAt = now;
+
+      // Response tracking
+      activeResponseId = null;
+      finalEmittedForActive = false;
+
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "conversation.item.create",
+            item: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text }],
+            },
+          })
+        );
+        logServer(
+          `[OpenAI] conversation.item.create sent (debounced): "${text.slice(0, 80)}${text.length > 80 ? "…" : ""}"`
+        );
+      } catch (e) {
+        logServer("[OpenAI] conversation.item.create FAILED: " + (e?.message || e));
+        responseInFlight = false;
+        return;
+      }
+
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "response.create",
+            response: {
+              modalities: ["text"],
+              instructions:
+                "You are the agent's live call-coach. Reply with a suggested agent response in 1-3 sentences. " +
+                "Be direct and helpful. If missing a key detail, ask exactly ONE clarifying question. " +
+                "Do not mention you are an AI.",
+            },
+          })
+        );
+        logServer("[OpenAI] response.create sent");
+      } catch (e) {
+        logServer("[OpenAI] response.create FAILED: " + (e?.message || e));
+        responseInFlight = false;
+      }
+    }, RESPONSE_DELAY_MS);
+  }
+
   ws.on("open", () => {
     globalState.openaiConnected = true;
     sendStatus();
@@ -341,7 +411,7 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // Optional: log response lifecycle
+    // Trace response lifecycle to Render logs
     if (typeof msg.type === "string" && (msg.type.startsWith("response.") || msg.type === "error")) {
       console.log("[OpenAI evt]", msg.type);
     }
@@ -351,24 +421,19 @@ function connectOpenAIRealtime() {
       globalState.forceReset = false;
 
       responseInFlight = false;
-      lastTranscript = "";
       lastCreateAt = 0;
+      lastTranscript = "";
 
       pendingTranscript = null;
-      if (pendingTimer) {
-        clearTimeout(pendingTimer);
-        pendingTimer = null;
-      }
+      clearPendingTimer();
 
       activeResponseId = null;
       finalEmittedForActive = false;
 
-      lastFinalAt = 0;
-      lastStartAt = 0;
-
       try {
         ws.send(JSON.stringify({ type: "response.cancel" }));
       } catch {}
+
       logServer("[OpenAI] force reset applied (response.cancel + gate reset)");
     }
 
@@ -386,114 +451,39 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // Clear suggestion ONLY when a new response truly starts
+    // Clear suggestion only when a response truly starts (prevents “flash then wipe”)
     if (msg.type === "response.created") {
       activeResponseId = msg.response?.id || null;
       finalEmittedForActive = false;
-
-      lastStartAt = Date.now();
       broadcast({ type: "suggestion_reset" });
       return;
     }
 
-    // Transcription completed (debounced trigger)
+    // Transcription completed: immediate transcript + delayed suggestion trigger
     if (msg.type === "conversation.item.input_audio_transcription.completed") {
       const text = (msg.transcript || "").trim();
       if (!text) return;
 
-      // Transcript stays immediate
+      // Transcript stays instant
       broadcast({ type: "transcript", text });
 
-      // Suppress exact duplicates
+      // Suppress exact duplicate transcript events
       if (text === lastTranscript) return;
       lastTranscript = text;
 
-      // Store pending, restart timer so we trigger only after quiet period
+      // If it’s a tiny micro-utterance, still allow it, but it will get absorbed by the delay
       pendingTranscript = text;
-
-      if (pendingTimer) {
-        clearTimeout(pendingTimer);
-        pendingTimer = null;
-      }
-
-      pendingTimer = setTimeout(() => {
-        pendingTimer = null;
-
-        if (responseInFlight) return;
-
-        const now = Date.now();
-
-        // micro-utterance / double-response protection:
-        if (now - lastFinalAt < MIN_MS_AFTER_FINAL) return;
-        if (now - lastStartAt < MIN_MS_BETWEEN_STARTS) return;
-
-        const tooSoon = now - lastCreateAt < 450;
-        if (tooSoon) return;
-
-        responseInFlight = true;
-        lastCreateAt = now;
-
-        // Reset tracking for this run
-        activeResponseId = null;
-        finalEmittedForActive = false;
-
-        const userText = pendingTranscript || "";
-
-        try {
-          ws.send(
-            JSON.stringify({
-              type: "conversation.item.create",
-              item: {
-                type: "message",
-                role: "user",
-                content: [{ type: "input_text", text: userText }],
-              },
-            })
-          );
-          logServer(
-            `[OpenAI] conversation.item.create (delayed ${RESPONSE_DELAY_MS}ms): "${userText.slice(0, 80)}${
-              userText.length > 80 ? "…" : ""
-            }"`
-          );
-        } catch (e) {
-          logServer("[OpenAI] conversation.item.create FAILED: " + (e?.message || e));
-          responseInFlight = false;
-          return;
-        }
-
-        try {
-          ws.send(
-            JSON.stringify({
-              type: "response.create",
-              response: {
-                modalities: ["text"],
-                instructions:
-                  "You are the agent's live call-coach. Reply with a suggested agent response in 1-3 sentences. " +
-                  "Be direct and helpful. If missing a key detail, ask exactly ONE clarifying question. " +
-                  "Do not mention you are an AI.",
-              },
-            })
-          );
-          logServer("[OpenAI] response.create sent (delayed)");
-        } catch (e) {
-          logServer("[OpenAI] response.create FAILED: " + (e?.message || e));
-          responseInFlight = false;
-        }
-      }, RESPONSE_DELAY_MS);
-
+      scheduleResponseCreate();
       return;
     }
 
-    // IMPORTANT: ignore output_item.added completely (it causes the “early flash”)
-    if (msg.type === "response.output_item.added") {
-      return;
-    }
-
-    // Terminal: response.done (emit ONE final suggestion)
+    // FINAL-ONLY:
+    // Do NOT emit on deltas or output_item.added. Those cause the flicker / “two responses”.
     if (msg.type === "response.done") {
       const status = msg.response?.status;
       const err = msg.response?.status_details?.error || msg.response?.error || null;
 
+      // If response failed, surface as openai_error
       if (status === "failed" || err) {
         const text =
           err?.message ||
@@ -507,30 +497,35 @@ function connectOpenAIRealtime() {
         return;
       }
 
-      // Emit final exactly once per response id
-      const rid = msg.response?.id || activeResponseId || null;
-      if (rid && rid === activeResponseId && finalEmittedForActive) {
+      const rid = msg.response?.id || null;
+
+      // If we have an activeResponseId, enforce single final emit per response id
+      if (activeResponseId && rid && rid !== activeResponseId) {
+        // Different response; ignore
+        return;
+      }
+      if (finalEmittedForActive) {
+        // Duplicate "done" path; ignore
         responseInFlight = false;
         return;
       }
-      activeResponseId = rid || activeResponseId;
-      finalEmittedForActive = true;
 
       let full = extractTextFromOutput(msg.response?.output);
       if (!full) full = deepFindText(msg, 2000);
 
       if (full) {
         emitSuggestionChunk(full);
-        lastFinalAt = Date.now();
-        logServer(`[OpenAI] FINAL suggestion from response.done (${full.length} chars)`);
+        logServer(`[OpenAI] final suggestion emitted (${full.length} chars)`);
       } else {
         logServer("[OpenAI] response.done had NO extractable text (payload shape mismatch)");
       }
 
+      finalEmittedForActive = true;
       responseInFlight = false;
       return;
     }
 
+    // Safety: make sure gate drops on other terminal signals too
     if (msg.type === "response.completed" || msg.type === "response.cancelled" || msg.type === "response.failed") {
       responseInFlight = false;
       return;
@@ -603,7 +598,7 @@ twilioWss.on("connection", (twilioWs) => {
 
     if (msg.event === "start") {
       logServer("[Twilio] --- call start ---");
-      broadcast({ type: "suggestion_reset" });
+      broadcast({ type: "suggestion_reset" }); // ONLY clear here
       return;
     }
 
