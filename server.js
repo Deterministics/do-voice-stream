@@ -219,6 +219,11 @@ function connectOpenAIRealtime() {
   let lastTranscript = "";
   let lastCreateAt = 0;
 
+  // === REQUESTED CHANGE: delayed + replaceable trigger ===
+  let pendingTranscript = null;
+  let pendingTimer = null;
+  const RESPONSE_DELAY_MS = 800; // tune: 650–900ms
+
   const emitSuggestionDelta = (text) => {
     if (!text) return;
     broadcast({ type: "suggestion", text });
@@ -349,9 +354,19 @@ function connectOpenAIRealtime() {
     // Force reset
     if (globalState.forceReset) {
       globalState.forceReset = false;
+
+      // reset gates
       responseInFlight = false;
       lastTranscript = "";
       lastCreateAt = 0;
+
+      // reset pending timer + transcript (requested tuning feature safety)
+      pendingTranscript = null;
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+
       try {
         ws.send(JSON.stringify({ type: "response.cancel" }));
       } catch {}
@@ -377,60 +392,76 @@ function connectOpenAIRealtime() {
       const text = (msg.transcript || "").trim();
       if (!text) return;
 
+      // Transcript display stays IMMEDIATE
       broadcast({ type: "transcript", text });
 
-      // IMPORTANT CHANGE:
-      // DO NOT clear suggestion box on every tiny transcript segment.
-      // It will wipe before you see anything.
-      // We only clear on call start / force reset.
-
-      const now = Date.now();
+      // Existing "same text" suppression remains (prevents repeats)
       const isSame = text === lastTranscript;
-      const tooSoon = now - lastCreateAt < 450;
-      if (isSame || tooSoon) return;
-
+      if (isSame) return;
       lastTranscript = text;
 
-      if (responseInFlight) return;
-      responseInFlight = true;
-      lastCreateAt = now;
+      // === REQUESTED CHANGE: delayed trigger that resets on new transcripts ===
+      pendingTranscript = text;
 
-      try {
-        ws.send(
-          JSON.stringify({
-            type: "conversation.item.create",
-            item: {
-              type: "message",
-              role: "user",
-              content: [{ type: "input_text", text }],
-            },
-          })
-        );
-        logServer(`[OpenAI] conversation.item.create sent: "${text.slice(0, 80)}${text.length > 80 ? "…" : ""}"`);
-      } catch (e) {
-        logServer("[OpenAI] conversation.item.create FAILED: " + (e?.message || e));
-        responseInFlight = false;
-        return;
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
       }
 
-      try {
-        ws.send(
-          JSON.stringify({
-            type: "response.create",
-            response: {
-              modalities: ["text"],
-              instructions:
-                "You are the agent's live call-coach. Reply with a suggested agent response in 1-3 sentences. " +
-                "Be direct and helpful. If missing a key detail, ask exactly ONE clarifying question. " +
-                "Do not mention you are an AI.",
-            },
-          })
-        );
-        logServer("[OpenAI] response.create sent");
-      } catch (e) {
-        logServer("[OpenAI] response.create FAILED: " + (e?.message || e));
-        responseInFlight = false;
-      }
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+
+        // keep responseInFlight gate intact
+        if (responseInFlight) return;
+
+        const now = Date.now();
+        const tooSoon = now - lastCreateAt < 450; // keep existing debounce
+        if (tooSoon) return;
+
+        responseInFlight = true;
+        lastCreateAt = now;
+
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "conversation.item.create",
+              item: {
+                type: "message",
+                role: "user",
+                content: [{ type: "input_text", text: pendingTranscript }],
+              },
+            })
+          );
+          logServer(
+            `[OpenAI] conversation.item.create (delayed ${RESPONSE_DELAY_MS}ms): "${pendingTranscript.slice(0, 80)}${
+              pendingTranscript.length > 80 ? "…" : ""
+            }"`
+          );
+        } catch (e) {
+          logServer("[OpenAI] conversation.item.create FAILED: " + (e?.message || e));
+          responseInFlight = false;
+          return;
+        }
+
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "response.create",
+              response: {
+                modalities: ["text"],
+                instructions:
+                  "You are the agent's live call-coach. Reply with a suggested agent response in 1-3 sentences. " +
+                  "Be direct and helpful. If missing a key detail, ask exactly ONE clarifying question. " +
+                  "Do not mention you are an AI.",
+              },
+            })
+          );
+          logServer("[OpenAI] response.create sent (delayed)");
+        } catch (e) {
+          logServer("[OpenAI] response.create FAILED: " + (e?.message || e));
+          responseInFlight = false;
+        }
+      }, RESPONSE_DELAY_MS);
 
       return;
     }
