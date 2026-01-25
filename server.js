@@ -97,7 +97,7 @@ app.get("/dashboard", (req, res) => {
       <textarea id="transcript" readonly></textarea>
     </div>
     <div class="card">
-      <h3>Suggested Agent Response (live)</h3>
+      <h3>Suggested Agent Response (final-only)</h3>
       <textarea id="suggestion" readonly></textarea>
     </div>
   </div>
@@ -164,7 +164,7 @@ app.get("/dashboard", (req, res) => {
         return;
       }
 
-      // FINAL-ONLY: overwrite box with the final suggestion (prevents flicker/duplicate stacking)
+      // FINAL-ONLY: overwrite with final suggestion
       if (msg.type === "suggestion_chunk") {
         suggestionEl.value = msg.text;
         suggestionEl.scrollTop = suggestionEl.scrollHeight;
@@ -212,15 +212,19 @@ function connectOpenAIRealtime() {
   let lastTranscript = "";
   let lastCreateAt = 0;
 
-  // ---- requested tuning: small delay after last utterance (debounced) ----
+  // Debounced trigger after last utterance
   let pendingTranscript = null;
   let pendingTimer = null;
-  const RESPONSE_DELAY_MS = 1200; // tune: 1000–1500ms
 
-  // ---- patch: eliminate flicker/duplicates by allowing ONLY final output ----
-  const STREAM_PARTIAL_SUGGESTION = false; // keep false to prevent any early text flash
+  // Tune these:
+  const RESPONSE_DELAY_MS = 1200;      // delay after last transcript completion
+  const MIN_MS_AFTER_FINAL = 900;      // cooldown after a final suggestion (prevents immediate 2nd response)
+  const MIN_MS_BETWEEN_STARTS = 1200;  // minimum time between response starts
 
-  // ---- patch: clear suggestion ONLY when a response truly starts ----
+  let lastFinalAt = 0;
+  let lastStartAt = 0;
+
+  // Response identity tracking (final-only)
   let activeResponseId = null;
   let finalEmittedForActive = false;
 
@@ -248,7 +252,7 @@ function connectOpenAIRealtime() {
     return out.trim();
   }
 
-  // HARD fallback: search the whole response.done payload for plausible text fields.
+  // Fallback scan entire payload for plausible text fields
   function deepFindText(root, maxChars = 2000) {
     const preferredKeys = new Set(["text", "output_text", "transcript", "delta"]);
     const seen = new Set();
@@ -266,7 +270,6 @@ function connectOpenAIRealtime() {
         continue;
       }
 
-      // First pass: preferred keys
       for (const k of Object.keys(cur)) {
         if (!preferredKeys.has(k)) continue;
         const v = cur[k];
@@ -278,7 +281,6 @@ function connectOpenAIRealtime() {
         }
       }
 
-      // Second pass: everything else
       for (const k of Object.keys(cur)) {
         if (preferredKeys.has(k)) continue;
         const v = cur[k];
@@ -339,7 +341,7 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // Trace response lifecycle to Render logs
+    // Optional: log response lifecycle
     if (typeof msg.type === "string" && (msg.type.startsWith("response.") || msg.type === "error")) {
       console.log("[OpenAI evt]", msg.type);
     }
@@ -361,6 +363,9 @@ function connectOpenAIRealtime() {
       activeResponseId = null;
       finalEmittedForActive = false;
 
+      lastFinalAt = 0;
+      lastStartAt = 0;
+
       try {
         ws.send(JSON.stringify({ type: "response.cancel" }));
       } catch {}
@@ -381,11 +386,12 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // PATCH: clear suggestion ONLY when a response truly starts (prevents “flash then wipe”)
+    // Clear suggestion ONLY when a new response truly starts
     if (msg.type === "response.created") {
       activeResponseId = msg.response?.id || null;
       finalEmittedForActive = false;
 
+      lastStartAt = Date.now();
       broadcast({ type: "suggestion_reset" });
       return;
     }
@@ -416,20 +422,23 @@ function connectOpenAIRealtime() {
         if (responseInFlight) return;
 
         const now = Date.now();
+
+        // micro-utterance / double-response protection:
+        if (now - lastFinalAt < MIN_MS_AFTER_FINAL) return;
+        if (now - lastStartAt < MIN_MS_BETWEEN_STARTS) return;
+
         const tooSoon = now - lastCreateAt < 450;
         if (tooSoon) return;
 
         responseInFlight = true;
         lastCreateAt = now;
 
-        // IMPORTANT: do NOT clear suggestions here.
-        // We only clear on response.created, so nothing can “flash then disappear”.
-
-        // Reset response tracking for this new run
+        // Reset tracking for this run
         activeResponseId = null;
         finalEmittedForActive = false;
 
         const userText = pendingTranscript || "";
+
         try {
           ws.send(
             JSON.stringify({
@@ -475,26 +484,13 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // OPTIONAL: streaming deltas (OFF by default to prevent early flash)
-    if (
-      STREAM_PARTIAL_SUGGESTION &&
-      (msg.type === "response.output_text.delta" ||
-        msg.type === "response.text.delta" ||
-        (typeof msg.type === "string" && msg.type.startsWith("response.") && msg.type.endsWith(".delta")))
-    ) {
-      // If you ever turn this on, do NOT write to the same suggestion box,
-      // or you will reintroduce flicker/early text.
-      return;
-    }
-
-    // PATCH: do NOT emit from output_item.added (major duplicate/early-text source)
+    // IMPORTANT: ignore output_item.added completely (it causes the “early flash”)
     if (msg.type === "response.output_item.added") {
       return;
     }
 
-    // Terminal: response.done
+    // Terminal: response.done (emit ONE final suggestion)
     if (msg.type === "response.done") {
-      // If response failed, surface as openai_error, not a "suggestion"
       const status = msg.response?.status;
       const err = msg.response?.status_details?.error || msg.response?.error || null;
 
@@ -511,7 +507,7 @@ function connectOpenAIRealtime() {
         return;
       }
 
-      // PATCH: emit final exactly once per response id
+      // Emit final exactly once per response id
       const rid = msg.response?.id || activeResponseId || null;
       if (rid && rid === activeResponseId && finalEmittedForActive) {
         responseInFlight = false;
@@ -525,6 +521,7 @@ function connectOpenAIRealtime() {
 
       if (full) {
         emitSuggestionChunk(full);
+        lastFinalAt = Date.now();
         logServer(`[OpenAI] FINAL suggestion from response.done (${full.length} chars)`);
       } else {
         logServer("[OpenAI] response.done had NO extractable text (payload shape mismatch)");
