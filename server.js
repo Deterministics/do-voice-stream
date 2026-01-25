@@ -233,6 +233,8 @@ function connectOpenAIRealtime() {
   });
 
   let responseInFlight = false;
+
+  // NEW: used to dedupe + debounce transcription triggers
   let lastTranscript = "";
   let lastCreateAt = 0;
 
@@ -250,8 +252,6 @@ function connectOpenAIRealtime() {
 
         // Twilio Media Streams inbound audio is typically G.711 u-law @ 8k
         input_audio_format: "g711_ulaw",
-        // You can leave output audio off since we only need text.
-        // output_audio_format: "g711_ulaw",
 
         // IMPORTANT: >= 0.6
         temperature: 0.7,
@@ -286,9 +286,6 @@ function connectOpenAIRealtime() {
     broadcast({ type: "log", text: `[OpenAI] error ${err?.message || err}` });
   });
 
-  // ------------------------------
-  // ONLY CHANGE: message handler
-  // ------------------------------
   ws.on("message", (raw) => {
     let msg;
     try {
@@ -297,7 +294,16 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // If your server gets stuck in "active response", hard reset it.
+    // Light event tracing (useful when suggestion output is empty)
+    if (
+      msg.type === "conversation.item.input_audio_transcription.completed" ||
+      msg.type === "error" ||
+      (typeof msg.type === "string" && msg.type.startsWith("response."))
+    ) {
+      broadcast({ type: "log", text: "[OpenAI evt] " + msg.type });
+    }
+
+    // If force reset requested, cancel any active response and release gate
     if (globalState.forceReset) {
       globalState.forceReset = false;
       responseInFlight = false;
@@ -308,96 +314,66 @@ function connectOpenAIRealtime() {
       } catch {}
     }
 
-    // -------------------------
-    // Helpers (robust extraction)
-    // -------------------------
-    const releaseInFlight = () => {
-      responseInFlight = false;
-    };
-
-    const maybeBroadcastDelta = (delta) => {
-      if (!delta) return;
-      broadcast({ type: "suggestion", text: delta });
-    };
-
-    const extractAnyTextDelta = (m) => {
-      // Primary known case
-      if (typeof m?.delta === "string" && m.delta.length) return m.delta;
-
-      // Some variants put text in nested objects
-      const c0 = m?.content?.[0];
-      if (typeof c0?.delta === "string" && c0.delta.length) return c0.delta;
-      if (typeof c0?.text === "string" && c0.text.length) return c0.text;
-
-      const item = m?.item;
-      const ic0 = item?.content?.[0];
-      if (typeof ic0?.delta === "string" && ic0.delta.length) return ic0.delta;
-      if (typeof ic0?.text === "string" && ic0.text.length) return ic0.text;
-
-      return "";
-    };
-
-    const isResponseDeltaEvent = (t) => {
-      if (!t) return false;
-      return (
-        t === "response.output_text.delta" ||
-        t === "response.text.delta" ||
-        t === "response.output_item.delta" ||
-        t === "response.output_item.added" ||
-        (typeof t === "string" && t.startsWith("response.") && t.endsWith(".delta"))
-      );
-    };
-
-    const isResponseTerminalEvent = (t) => {
-      return (
-        t === "response.done" ||
-        t === "response.completed" ||
-        t === "response.cancelled" ||
-        t === "response.failed"
-      );
-    };
-
-    // -------------------------
-    // Error handling
-    // -------------------------
+    // Broadcast OpenAI errors to dashboard
     if (msg.type === "error") {
       broadcast({
         type: "openai_error",
         text: msg.error?.message || JSON.stringify(msg),
       });
 
-      // If OpenAI says there's already an active response, DO NOT send another.
+      // If OpenAI says there's already an active response, do not send another.
       if (msg.error?.code === "conversation_already_has_active_response") {
-        responseInFlight = true;
-      } else {
-        // For other errors, allow retry on next transcript
-        releaseInFlight();
+        responseInFlight = true; // it *is* active; wait for done
       }
       return;
     }
 
-    // -------------------------
-    // Transcription trigger
-    // -------------------------
+    // When transcription completes, you'll see this event
     if (msg.type === "conversation.item.input_audio_transcription.completed") {
       const text = (msg.transcript || "").trim();
       if (!text) return;
 
       broadcast({ type: "transcript", text });
 
-      // Debounce + dedupe so we don't spam response.create
+      // Optional: clear suggestion pane at the start of a new user turn
+      broadcast({ type: "suggestion_reset" });
+
+      // Debounce + dedupe (prevents spam + concurrency errors)
       const now = Date.now();
       const isSameAsLast = text === lastTranscript;
-      const tooSoon = now - lastCreateAt < 350;
-
+      const tooSoon = now - lastCreateAt < 450;
       if (isSameAsLast || tooSoon) return;
 
       lastTranscript = text;
 
-      if (!responseInFlight) {
-        responseInFlight = true;
-        lastCreateAt = now;
+      if (responseInFlight) return;
 
+      responseInFlight = true;
+      lastCreateAt = now;
+
+      // IMPORTANT FIX:
+      // Ensure the model has an explicit user message item to respond to.
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "conversation.item.create",
+            item: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text }],
+            },
+          })
+        );
+        broadcast({ type: "log", text: "[OpenAI] conversation.item.create sent" });
+      } catch (e) {
+        broadcast({
+          type: "log",
+          text: "[OpenAI] conversation.item.create send failed: " + (e?.message || e),
+        });
+      }
+
+      // Now request the coached reply
+      try {
         ws.send(
           JSON.stringify({
             type: "response.create",
@@ -410,24 +386,53 @@ function connectOpenAIRealtime() {
             },
           })
         );
+        broadcast({ type: "log", text: "[OpenAI] response.create sent" });
+      } catch (e) {
+        broadcast({
+          type: "log",
+          text: "[OpenAI] response.create send failed: " + (e?.message || e),
+        });
+        responseInFlight = false;
+      }
+
+      return;
+    }
+
+    // Stream model output text (multiple possible event shapes)
+    if (
+      msg.type === "response.output_text.delta" ||
+      msg.type === "response.text.delta" ||
+      msg.type === "response.output_item.delta" ||
+      msg.type === "response.output_item.added" ||
+      (typeof msg.type === "string" && msg.type.startsWith("response.") && msg.type.endsWith(".delta"))
+    ) {
+      let delta = "";
+
+      if (typeof msg.delta === "string") delta = msg.delta;
+
+      const c0 = msg?.content?.[0];
+      if (!delta && typeof c0?.delta === "string") delta = c0.delta;
+      if (!delta && typeof c0?.text === "string") delta = c0.text;
+
+      const item = msg?.item;
+      const ic0 = item?.content?.[0];
+      if (!delta && typeof ic0?.delta === "string") delta = ic0.delta;
+      if (!delta && typeof ic0?.text === "string") delta = ic0.text;
+
+      if (delta) {
+        broadcast({ type: "suggestion", text: delta });
       }
       return;
     }
 
-    // -------------------------
-    // Stream suggestion deltas (robust)
-    // -------------------------
-    if (isResponseDeltaEvent(msg.type)) {
-      const delta = extractAnyTextDelta(msg);
-      if (delta) maybeBroadcastDelta(delta);
-      return;
-    }
-
-    // -------------------------
     // Release gate on ANY terminal outcome
-    // -------------------------
-    if (isResponseTerminalEvent(msg.type)) {
-      releaseInFlight();
+    if (
+      msg.type === "response.done" ||
+      msg.type === "response.completed" ||
+      msg.type === "response.cancelled" ||
+      msg.type === "response.failed"
+    ) {
+      responseInFlight = false;
       return;
     }
   });
