@@ -165,7 +165,7 @@ app.get("/dashboard", (req, res) => {
       }
 
       if (msg.type === "suggestion_chunk") {
-        // NEW: show responses with a separator so you can see them even with many tiny transcript segments
+        // If you reset before each response, this will show ONE clean suggestion at a time.
         if (suggestionEl.value) suggestionEl.value += "\\n\\n---\\n\\n";
         suggestionEl.value += msg.text;
         suggestionEl.scrollTop = suggestionEl.scrollHeight;
@@ -219,10 +219,10 @@ function connectOpenAIRealtime() {
   let lastTranscript = "";
   let lastCreateAt = 0;
 
-  // === REQUESTED CHANGE: delayed + replaceable trigger ===
+  // === TUNING (requested): delayed + replaceable trigger ===
   let pendingTranscript = null;
   let pendingTimer = null;
-  const RESPONSE_DELAY_MS = 800; // tune: 650–900ms
+  const RESPONSE_DELAY_MS = 1200; // requested: a little more delay after last utterance
 
   const emitSuggestionDelta = (text) => {
     if (!text) return;
@@ -289,7 +289,6 @@ function connectOpenAIRealtime() {
         if (preferredKeys.has(k)) continue;
         const v = cur[k];
         if (typeof v === "string" && v.trim()) {
-          // Avoid grabbing huge JSON-y strings; still allow normal text
           const s = v.trim();
           if (s.length <= 800) {
             result += (result ? "\n" : "") + s;
@@ -355,12 +354,10 @@ function connectOpenAIRealtime() {
     if (globalState.forceReset) {
       globalState.forceReset = false;
 
-      // reset gates
       responseInFlight = false;
       lastTranscript = "";
       lastCreateAt = 0;
 
-      // reset pending timer + transcript (requested tuning feature safety)
       pendingTranscript = null;
       if (pendingTimer) {
         clearTimeout(pendingTimer);
@@ -395,12 +392,12 @@ function connectOpenAIRealtime() {
       // Transcript display stays IMMEDIATE
       broadcast({ type: "transcript", text });
 
-      // Existing "same text" suppression remains (prevents repeats)
+      // Existing "same text" suppression remains
       const isSame = text === lastTranscript;
       if (isSame) return;
       lastTranscript = text;
 
-      // === REQUESTED CHANGE: delayed trigger that resets on new transcripts ===
+      // Delayed trigger: replace pending transcript + restart timer
       pendingTranscript = text;
 
       if (pendingTimer) {
@@ -420,6 +417,9 @@ function connectOpenAIRealtime() {
 
         responseInFlight = true;
         lastCreateAt = now;
+
+        // === REQUESTED CHANGE: ONLY ONE suggested response (overwrite previous) ===
+        broadcast({ type: "suggestion_reset" });
 
         try {
           ws.send(
@@ -494,11 +494,9 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // Terminal: response.done (your logs show this definitely happens)
+    // Terminal: response.done
     if (msg.type === "response.done") {
-      // ============================
-      // PATCH ONLY: if response failed, surface as openai_error, not a "suggestion"
-      // ============================
+      // PATCH: route failures to openai_error, not suggestions
       const status = msg.response?.status;
       const err = msg.response?.status_details?.error || msg.response?.error || null;
 
@@ -514,14 +512,10 @@ function connectOpenAIRealtime() {
         responseInFlight = false;
         return;
       }
-      // ============================
-      // end PATCH ONLY
-      // ============================
 
       let full = extractTextFromOutput(msg.response?.output);
 
       if (!full) {
-        // Fallback scan entire payload
         full = deepFindText(msg, 2000);
       }
 
@@ -529,7 +523,6 @@ function connectOpenAIRealtime() {
         emitSuggestionChunk(full);
         logServer(`[OpenAI] extracted suggestion from response.done (${full.length} chars)`);
       } else {
-        // If this triggers, we STILL aren’t matching the payload shape; at least we’ll know.
         logServer("[OpenAI] response.done had NO extractable text (payload shape mismatch)");
       }
 
@@ -609,7 +602,7 @@ twilioWss.on("connection", (twilioWs) => {
 
     if (msg.event === "start") {
       logServer("[Twilio] --- call start ---");
-      broadcast({ type: "suggestion_reset" }); // ONLY clear here
+      broadcast({ type: "suggestion_reset" }); // ONLY clear here (also clears on each new response now)
       return;
     }
 
