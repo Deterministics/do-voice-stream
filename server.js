@@ -465,6 +465,28 @@ function connectOpenAIRealtime() {
 
     // Terminal: response.done (your logs show this definitely happens)
     if (msg.type === "response.done") {
+      // ============================
+      // PATCH ONLY: if response failed, surface as openai_error, not a "suggestion"
+      // ============================
+      const status = msg.response?.status;
+      const err = msg.response?.status_details?.error || msg.response?.error || null;
+
+      if (status === "failed" || err) {
+        const text =
+          err?.message ||
+          err?.code ||
+          (typeof err === "string" ? err : "") ||
+          JSON.stringify(err || msg.response || msg, null, 0);
+
+        broadcast({ type: "openai_error", text });
+        logServer(`[OpenAI] response.done FAILED: ${text}`);
+        responseInFlight = false;
+        return;
+      }
+      // ============================
+      // end PATCH ONLY
+      // ============================
+
       let full = extractTextFromOutput(msg.response?.output);
 
       if (!full) {
