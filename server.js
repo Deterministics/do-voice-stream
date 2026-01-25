@@ -22,9 +22,8 @@ if (!OPENAI_API_KEY) {
 const app = express();
 const server = http.createServer(app);
 
-// One WS server for the dashboard (agent UI)
+// WS servers (noServer because we route upgrades ourselves)
 const dashboardWss = new WebSocketServer({ noServer: true });
-// One WS server for Twilio Media Streams
 const twilioWss = new WebSocketServer({ noServer: true });
 
 const dashboardClients = new Set();
@@ -60,8 +59,8 @@ function sendStatus() {
 app.get("/health", (req, res) => res.status(200).send("ok"));
 
 app.get("/dashboard", (req, res) => {
-  // Simple static HTML (no build step) so Render deploy stays easy.
-  // Type token then connect.
+  // IMPORTANT: Use the ORIGINAL route name the project expects:
+  // /dashboard-ws?token=...
   const html = `<!doctype html>
 <html>
 <head>
@@ -138,7 +137,8 @@ app.get("/dashboard", (req, res) => {
 
     if (ws && ws.readyState === WebSocket.OPEN) ws.close();
 
-    const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/dashboard/ws?token=" + encodeURIComponent(token);
+    // IMPORTANT: ORIGINAL PATH
+    const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/dashboard-ws?token=" + encodeURIComponent(token);
     ws = new WebSocket(url);
 
     ws.onopen = () => {
@@ -233,8 +233,6 @@ function connectOpenAIRealtime() {
   });
 
   let responseInFlight = false;
-
-  // NEW: used to dedupe + debounce transcription triggers
   let lastTranscript = "";
   let lastCreateAt = 0;
 
@@ -243,28 +241,14 @@ function connectOpenAIRealtime() {
     sendStatus();
     broadcast({ type: "log", text: `[OpenAI] connected (${OPENAI_MODEL})` });
 
-    // CRITICAL FIX:
-    // temperature must be >= 0.6 (your logs prove 0.2 gets rejected)
     const sessionUpdate = {
       type: "session.update",
       session: {
         modalities: ["text"],
-
-        // Twilio Media Streams inbound audio is typically G.711 u-law @ 8k
         input_audio_format: "g711_ulaw",
-
-        // IMPORTANT: >= 0.6
         temperature: 0.7,
-
-        // Turn detection helps segment speech
         turn_detection: { type: "server_vad" },
-
-        // Enable transcription of inbound audio
-        input_audio_transcription: {
-          model: "gpt-4o-mini-transcribe",
-        },
-
-        // Keep responses short and usable for an agent prompt
+        input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
         instructions:
           "You are a call-coach. Produce concise suggested replies for the agent. " +
           "Do not mention you are an AI. Ask one clarifying question when needed.",
@@ -294,7 +278,7 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // Light event tracing (useful when suggestion output is empty)
+    // Minimal tracing
     if (
       msg.type === "conversation.item.input_audio_transcription.completed" ||
       msg.type === "error" ||
@@ -303,7 +287,7 @@ function connectOpenAIRealtime() {
       broadcast({ type: "log", text: "[OpenAI evt] " + msg.type });
     }
 
-    // If force reset requested, cancel any active response and release gate
+    // Force reset
     if (globalState.forceReset) {
       globalState.forceReset = false;
       responseInFlight = false;
@@ -314,31 +298,28 @@ function connectOpenAIRealtime() {
       } catch {}
     }
 
-    // Broadcast OpenAI errors to dashboard
+    // Errors
     if (msg.type === "error") {
       broadcast({
         type: "openai_error",
         text: msg.error?.message || JSON.stringify(msg),
       });
-
-      // If OpenAI says there's already an active response, do not send another.
       if (msg.error?.code === "conversation_already_has_active_response") {
-        responseInFlight = true; // it *is* active; wait for done
+        responseInFlight = true;
+      } else {
+        responseInFlight = false;
       }
       return;
     }
 
-    // When transcription completes, you'll see this event
+    // Trigger on transcription completion
     if (msg.type === "conversation.item.input_audio_transcription.completed") {
       const text = (msg.transcript || "").trim();
       if (!text) return;
 
       broadcast({ type: "transcript", text });
-
-      // Optional: clear suggestion pane at the start of a new user turn
       broadcast({ type: "suggestion_reset" });
 
-      // Debounce + dedupe (prevents spam + concurrency errors)
       const now = Date.now();
       const isSameAsLast = text === lastTranscript;
       const tooSoon = now - lastCreateAt < 450;
@@ -347,64 +328,47 @@ function connectOpenAIRealtime() {
       lastTranscript = text;
 
       if (responseInFlight) return;
-
       responseInFlight = true;
       lastCreateAt = now;
 
-      // IMPORTANT FIX:
-      // Ensure the model has an explicit user message item to respond to.
-      try {
-        ws.send(
-          JSON.stringify({
-            type: "conversation.item.create",
-            item: {
-              type: "message",
-              role: "user",
-              content: [{ type: "input_text", text }],
-            },
-          })
-        );
-        broadcast({ type: "log", text: "[OpenAI] conversation.item.create sent" });
-      } catch (e) {
-        broadcast({
-          type: "log",
-          text: "[OpenAI] conversation.item.create send failed: " + (e?.message || e),
-        });
-      }
+      // Create explicit user message item then request response
+      ws.send(
+        JSON.stringify({
+          type: "conversation.item.create",
+          item: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text }],
+          },
+        })
+      );
+      broadcast({ type: "log", text: "[OpenAI] conversation.item.create sent" });
 
-      // Now request the coached reply
-      try {
-        ws.send(
-          JSON.stringify({
-            type: "response.create",
-            response: {
-              modalities: ["text"],
-              instructions:
-                "You are the agent's live call-coach. Reply with a suggested agent response in 1-3 sentences. " +
-                "Be direct and helpful. If missing a key detail, ask exactly ONE clarifying question. " +
-                "Do not mention you are an AI.",
-            },
-          })
-        );
-        broadcast({ type: "log", text: "[OpenAI] response.create sent" });
-      } catch (e) {
-        broadcast({
-          type: "log",
-          text: "[OpenAI] response.create send failed: " + (e?.message || e),
-        });
-        responseInFlight = false;
-      }
-
+      ws.send(
+        JSON.stringify({
+          type: "response.create",
+          response: {
+            modalities: ["text"],
+            instructions:
+              "You are the agent's live call-coach. Reply with a suggested agent response in 1-3 sentences. " +
+              "Be direct and helpful. If missing a key detail, ask exactly ONE clarifying question. " +
+              "Do not mention you are an AI.",
+          },
+        })
+      );
+      broadcast({ type: "log", text: "[OpenAI] response.create sent" });
       return;
     }
 
-    // Stream model output text (multiple possible event shapes)
+    // Stream output deltas
     if (
       msg.type === "response.output_text.delta" ||
       msg.type === "response.text.delta" ||
       msg.type === "response.output_item.delta" ||
       msg.type === "response.output_item.added" ||
-      (typeof msg.type === "string" && msg.type.startsWith("response.") && msg.type.endsWith(".delta"))
+      (typeof msg.type === "string" &&
+        msg.type.startsWith("response.") &&
+        msg.type.endsWith(".delta"))
     ) {
       let delta = "";
 
@@ -419,13 +383,11 @@ function connectOpenAIRealtime() {
       if (!delta && typeof ic0?.delta === "string") delta = ic0.delta;
       if (!delta && typeof ic0?.text === "string") delta = ic0.text;
 
-      if (delta) {
-        broadcast({ type: "suggestion", text: delta });
-      }
+      if (delta) broadcast({ type: "suggestion", text: delta });
       return;
     }
 
-    // Release gate on ANY terminal outcome
+    // Release gate on terminal events
     if (
       msg.type === "response.done" ||
       msg.type === "response.completed" ||
@@ -446,8 +408,10 @@ function connectOpenAIRealtime() {
 server.on("upgrade", (req, socket, head) => {
   const { url } = req;
 
-  // Dashboard ws: /dashboard/ws?token=...
-  if (url.startsWith("/dashboard/ws")) {
+  // DASHBOARD WS: SUPPORT BOTH OLD + NEW PATHS
+  // Old: /dashboard-ws?token=...
+  // New: /dashboard/ws?token=...
+  if (url.startsWith("/dashboard-ws") || url.startsWith("/dashboard/ws")) {
     const u = new URL(url, `http://${req.headers.host}`);
     const token = u.searchParams.get("token");
 
@@ -502,12 +466,6 @@ twilioWss.on("connection", (twilioWs) => {
       return;
     }
 
-    // Twilio Media Streams messages:
-    // { event: "connected" }
-    // { event: "start", start: {...} }
-    // { event: "media", media: { payload: "..." } }
-    // { event: "stop" }
-
     if (msg.event === "start") {
       broadcast({ type: "log", text: "[Twilio] --- call start ---" });
       broadcast({ type: "suggestion_reset" });
@@ -525,8 +483,6 @@ twilioWss.on("connection", (twilioWs) => {
     }
 
     if (msg.event === "media") {
-      // Forward inbound audio frames to OpenAI Realtime
-      // payload is base64 of g711_ulaw audio
       const payload = msg.media?.payload;
       if (!payload) return;
 
