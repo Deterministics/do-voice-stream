@@ -5,12 +5,6 @@ import { WebSocketServer, WebSocket } from "ws";
 
 const PORT = process.env.PORT || 10000;
 
-// REQUIRED env vars on Render:
-// - OPENAI_API_KEY
-// - DASHBOARD_TOKEN (must match what you type in /dashboard)
-// OPTIONAL:
-// - OPENAI_MODEL (defaults below)
-
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || "any-string-you-want";
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-realtime-preview";
@@ -22,15 +16,12 @@ if (!OPENAI_API_KEY) {
 const app = express();
 const server = http.createServer(app);
 
-// WS servers (noServer because we route upgrades ourselves)
 const dashboardWss = new WebSocketServer({ noServer: true });
 const twilioWss = new WebSocketServer({ noServer: true });
 
 const dashboardClients = new Set();
 
-// Global status
 const globalState = {
-  dashboardClients: 0,
   twilioConnected: false,
   openaiConnected: false,
   forceReset: false,
@@ -44,13 +35,21 @@ function broadcast(payload) {
 }
 
 function sendStatus() {
-  globalState.dashboardClients = dashboardClients.size;
   broadcast({
     type: "status",
-    dashboardClients: globalState.dashboardClients,
     twilioConnected: globalState.twilioConnected,
     openaiConnected: globalState.openaiConnected,
+    dashboardClients: dashboardClients.size,
   });
+}
+
+function logDash(line) {
+  broadcast({ type: "log", text: line });
+}
+
+function logServer(line) {
+  console.log(line);
+  logDash(line);
 }
 
 // --------------------
@@ -59,8 +58,7 @@ function sendStatus() {
 app.get("/health", (req, res) => res.status(200).send("ok"));
 
 app.get("/dashboard", (req, res) => {
-  // IMPORTANT: Use the ORIGINAL route name the project expects:
-  // /dashboard-ws?token=...
+  // IMPORTANT: Keep original dashboard ws path: /dashboard-ws?token=...
   const html = `<!doctype html>
 <html>
 <head>
@@ -137,19 +135,11 @@ app.get("/dashboard", (req, res) => {
 
     if (ws && ws.readyState === WebSocket.OPEN) ws.close();
 
-    // IMPORTANT: ORIGINAL PATH
     const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/dashboard-ws?token=" + encodeURIComponent(token);
     ws = new WebSocket(url);
 
-    ws.onopen = () => {
-      setPill(pillDash, true, "dashboard");
-      log("[dashboard] connected");
-    };
-
-    ws.onclose = () => {
-      setPill(pillDash, false, "dashboard");
-      log("[dashboard] closed");
-    };
+    ws.onopen = () => { setPill(pillDash, true, "dashboard"); log("[dashboard] connected"); };
+    ws.onclose = () => { setPill(pillDash, false, "dashboard"); log("[dashboard] closed"); };
 
     ws.onmessage = (ev) => {
       let msg;
@@ -161,19 +151,17 @@ app.get("/dashboard", (req, res) => {
         return;
       }
 
-      if (msg.type === "log") {
-        log(msg.text);
-        return;
-      }
-
-      if (msg.type === "openai_error") {
-        log("[openai_error] " + msg.text);
-        return;
-      }
+      if (msg.type === "log") return log(msg.text);
+      if (msg.type === "openai_error") return log("[openai_error] " + msg.text);
 
       if (msg.type === "transcript") {
         transcriptEl.value += (transcriptEl.value ? "\\n" : "") + msg.text;
         transcriptEl.scrollTop = transcriptEl.scrollHeight;
+        return;
+      }
+
+      if (msg.type === "suggestion_reset") {
+        suggestionEl.value = "";
         return;
       }
 
@@ -182,22 +170,13 @@ app.get("/dashboard", (req, res) => {
         suggestionEl.scrollTop = suggestionEl.scrollHeight;
         return;
       }
-
-      if (msg.type === "suggestion_reset") {
-        suggestionEl.value = "";
-        return;
-      }
     };
   };
 
   document.getElementById("resetBtn").onclick = async () => {
-    try {
-      await fetch("/force-reset", { method: "POST" });
-      log("[ui] force reset requested");
-      suggestionEl.value = "";
-    } catch (e) {
-      log("[ui] force reset failed: " + (e?.message || e));
-    }
+    await fetch("/force-reset", { method: "POST" });
+    log("[ui] force reset requested");
+    suggestionEl.value = "";
   };
 </script>
 </body>
@@ -207,14 +186,11 @@ app.get("/dashboard", (req, res) => {
 
 app.post("/force-reset", express.json(), (req, res) => {
   globalState.forceReset = true;
-  broadcast({ type: "log", text: "[UI] force reset set" });
   broadcast({ type: "suggestion_reset" });
+  logServer("[UI] force reset flagged");
   res.status(200).json({ ok: true });
 });
 
-// --------------------
-// Start server
-// --------------------
 server.listen(PORT, () => {
   console.log(`HTTP listening on ${PORT}`);
 });
@@ -236,10 +212,37 @@ function connectOpenAIRealtime() {
   let lastTranscript = "";
   let lastCreateAt = 0;
 
+  const emitSuggestion = (text) => {
+    if (!text) return;
+    broadcast({ type: "suggestion", text });
+  };
+
+  const extractTextFromOutput = (outputArr) => {
+    // output: [{type:"message", content:[{type:"output_text", text:"..."}]}] (common)
+    // also sometimes: content items use fields like "text" / "transcript"
+    let out = "";
+    if (!Array.isArray(outputArr)) return out;
+
+    for (const item of outputArr) {
+      const content = item?.content;
+      if (!Array.isArray(content)) continue;
+
+      for (const c of content) {
+        const t =
+          (typeof c?.text === "string" && c.text) ||
+          (typeof c?.transcript === "string" && c.transcript) ||
+          (typeof c?.delta === "string" && c.delta) ||
+          "";
+        if (t) out += t;
+      }
+    }
+    return out;
+  };
+
   ws.on("open", () => {
     globalState.openaiConnected = true;
     sendStatus();
-    broadcast({ type: "log", text: `[OpenAI] connected (${OPENAI_MODEL})` });
+    logServer(`[OpenAI] connected (${OPENAI_MODEL})`);
 
     const sessionUpdate = {
       type: "session.update",
@@ -261,13 +264,13 @@ function connectOpenAIRealtime() {
   ws.on("close", (code, reason) => {
     globalState.openaiConnected = false;
     sendStatus();
-    broadcast({ type: "log", text: `[OpenAI] closed ${code} ${reason || ""}` });
+    logServer(`[OpenAI] closed ${code} ${reason || ""}`);
   });
 
   ws.on("error", (err) => {
     globalState.openaiConnected = false;
     sendStatus();
-    broadcast({ type: "log", text: `[OpenAI] error ${err?.message || err}` });
+    logServer(`[OpenAI] error ${err?.message || err}`);
   });
 
   ws.on("message", (raw) => {
@@ -278,13 +281,9 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // Minimal tracing
-    if (
-      msg.type === "conversation.item.input_audio_transcription.completed" ||
-      msg.type === "error" ||
-      (typeof msg.type === "string" && msg.type.startsWith("response."))
-    ) {
-      broadcast({ type: "log", text: "[OpenAI evt] " + msg.type });
+    // ALWAYS trace response events to Render logs so we stop guessing.
+    if (typeof msg.type === "string" && (msg.type.startsWith("response.") || msg.type === "error")) {
+      console.log("[OpenAI evt]", msg.type);
     }
 
     // Force reset
@@ -296,14 +295,15 @@ function connectOpenAIRealtime() {
       try {
         ws.send(JSON.stringify({ type: "response.cancel" }));
       } catch {}
+      logServer("[OpenAI] force reset applied (response.cancel + gate reset)");
     }
 
-    // Errors
+    // Error handling
     if (msg.type === "error") {
-      broadcast({
-        type: "openai_error",
-        text: msg.error?.message || JSON.stringify(msg),
-      });
+      const text = msg.error?.message || JSON.stringify(msg);
+      broadcast({ type: "openai_error", text });
+      logServer(`[OpenAI] error event: ${text}`);
+
       if (msg.error?.code === "conversation_already_has_active_response") {
         responseInFlight = true;
       } else {
@@ -312,7 +312,7 @@ function connectOpenAIRealtime() {
       return;
     }
 
-    // Trigger on transcription completion
+    // Trigger on transcription completion (this is already working)
     if (msg.type === "conversation.item.input_audio_transcription.completed") {
       const text = (msg.transcript || "").trim();
       if (!text) return;
@@ -321,9 +321,9 @@ function connectOpenAIRealtime() {
       broadcast({ type: "suggestion_reset" });
 
       const now = Date.now();
-      const isSameAsLast = text === lastTranscript;
+      const isSame = text === lastTranscript;
       const tooSoon = now - lastCreateAt < 450;
-      if (isSameAsLast || tooSoon) return;
+      if (isSame || tooSoon) return;
 
       lastTranscript = text;
 
@@ -331,69 +331,83 @@ function connectOpenAIRealtime() {
       responseInFlight = true;
       lastCreateAt = now;
 
-      // Create explicit user message item then request response
-      ws.send(
-        JSON.stringify({
-          type: "conversation.item.create",
-          item: {
-            type: "message",
-            role: "user",
-            content: [{ type: "input_text", text }],
-          },
-        })
-      );
-      broadcast({ type: "log", text: "[OpenAI] conversation.item.create sent" });
+      // IMPORTANT: add user message item then create response
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "conversation.item.create",
+            item: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text }],
+            },
+          })
+        );
+        logServer(`[OpenAI] conversation.item.create sent: "${text.slice(0, 80)}${text.length > 80 ? "…" : ""}"`);
+      } catch (e) {
+        logServer("[OpenAI] conversation.item.create FAILED: " + (e?.message || e));
+        responseInFlight = false;
+        return;
+      }
 
-      ws.send(
-        JSON.stringify({
-          type: "response.create",
-          response: {
-            modalities: ["text"],
-            instructions:
-              "You are the agent's live call-coach. Reply with a suggested agent response in 1-3 sentences. " +
-              "Be direct and helpful. If missing a key detail, ask exactly ONE clarifying question. " +
-              "Do not mention you are an AI.",
-          },
-        })
-      );
-      broadcast({ type: "log", text: "[OpenAI] response.create sent" });
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "response.create",
+            response: {
+              modalities: ["text"],
+              instructions:
+                "You are the agent's live call-coach. Reply with a suggested agent response in 1-3 sentences. " +
+                "Be direct and helpful. If missing a key detail, ask exactly ONE clarifying question. " +
+                "Do not mention you are an AI.",
+            },
+          })
+        );
+        logServer("[OpenAI] response.create sent");
+      } catch (e) {
+        logServer("[OpenAI] response.create FAILED: " + (e?.message || e));
+        responseInFlight = false;
+      }
       return;
     }
 
-    // Stream output deltas
+    // -------- SUGGESTION EXTRACTION (ROBUST) --------
+
+    // 1) If we get streaming deltas, use them
     if (
       msg.type === "response.output_text.delta" ||
       msg.type === "response.text.delta" ||
-      msg.type === "response.output_item.delta" ||
-      msg.type === "response.output_item.added" ||
-      (typeof msg.type === "string" &&
-        msg.type.startsWith("response.") &&
-        msg.type.endsWith(".delta"))
+      (typeof msg.type === "string" && msg.type.startsWith("response.") && msg.type.endsWith(".delta"))
     ) {
-      let delta = "";
+      const delta =
+        (typeof msg?.delta === "string" && msg.delta) ||
+        (typeof msg?.content?.[0]?.delta === "string" && msg.content[0].delta) ||
+        (typeof msg?.item?.content?.[0]?.delta === "string" && msg.item.content[0].delta) ||
+        (typeof msg?.content?.[0]?.text === "string" && msg.content[0].text) ||
+        (typeof msg?.item?.content?.[0]?.text === "string" && msg.item.content[0].text) ||
+        "";
 
-      if (typeof msg.delta === "string") delta = msg.delta;
-
-      const c0 = msg?.content?.[0];
-      if (!delta && typeof c0?.delta === "string") delta = c0.delta;
-      if (!delta && typeof c0?.text === "string") delta = c0.text;
-
-      const item = msg?.item;
-      const ic0 = item?.content?.[0];
-      if (!delta && typeof ic0?.delta === "string") delta = ic0.delta;
-      if (!delta && typeof ic0?.text === "string") delta = ic0.text;
-
-      if (delta) broadcast({ type: "suggestion", text: delta });
+      if (delta) emitSuggestion(delta);
       return;
     }
 
-    // Release gate on terminal events
-    if (
-      msg.type === "response.done" ||
-      msg.type === "response.completed" ||
-      msg.type === "response.cancelled" ||
-      msg.type === "response.failed"
-    ) {
+    // 2) Many sessions deliver text in the output item added event (not deltas)
+    if (msg.type === "response.output_item.added") {
+      const full = extractTextFromOutput([msg.item]);
+      if (full) emitSuggestion(full);
+      return;
+    }
+
+    // 3) Worst-case: text only appears in response.done as a full blob
+    if (msg.type === "response.done") {
+      const full = extractTextFromOutput(msg.response?.output);
+      if (full) emitSuggestion(full);
+      responseInFlight = false;
+      return;
+    }
+
+    // Release gate on other terminal events
+    if (msg.type === "response.completed" || msg.type === "response.cancelled" || msg.type === "response.failed") {
       responseInFlight = false;
       return;
     }
@@ -408,9 +422,7 @@ function connectOpenAIRealtime() {
 server.on("upgrade", (req, socket, head) => {
   const { url } = req;
 
-  // DASHBOARD WS: SUPPORT BOTH OLD + NEW PATHS
-  // Old: /dashboard-ws?token=...
-  // New: /dashboard/ws?token=...
+  // DASHBOARD WS: support both old/new
   if (url.startsWith("/dashboard-ws") || url.startsWith("/dashboard/ws")) {
     const u = new URL(url, `http://${req.headers.host}`);
     const token = u.searchParams.get("token");
@@ -427,7 +439,7 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
-  // Twilio media stream: /stream
+  // Twilio media stream
   if (url.startsWith("/stream")) {
     twilioWss.handleUpgrade(req, socket, head, (ws) => {
       twilioWss.emit("connection", ws, req);
@@ -443,9 +455,9 @@ server.on("upgrade", (req, socket, head) => {
 dashboardWss.on("connection", (ws) => {
   dashboardClients.add(ws);
   sendStatus();
-
   ws.on("close", () => {
     dashboardClients.delete(ws);
+    sendStatus();
   });
 });
 
@@ -453,9 +465,8 @@ dashboardWss.on("connection", (ws) => {
 twilioWss.on("connection", (twilioWs) => {
   globalState.twilioConnected = true;
   sendStatus();
-  broadcast({ type: "log", text: "[Twilio] stream connected" });
+  logServer("[Twilio] stream connected");
 
-  // Connect OpenAI for this call
   const openaiWs = connectOpenAIRealtime();
 
   twilioWs.on("message", (data) => {
@@ -467,13 +478,13 @@ twilioWss.on("connection", (twilioWs) => {
     }
 
     if (msg.event === "start") {
-      broadcast({ type: "log", text: "[Twilio] --- call start ---" });
+      logServer("[Twilio] --- call start ---");
       broadcast({ type: "suggestion_reset" });
       return;
     }
 
     if (msg.event === "stop") {
-      broadcast({ type: "log", text: "[Twilio] --- call stop ---" });
+      logServer("[Twilio] --- call stop ---");
       globalState.twilioConnected = false;
       sendStatus();
       try {
@@ -487,12 +498,7 @@ twilioWss.on("connection", (twilioWs) => {
       if (!payload) return;
 
       if (openaiWs && openaiWs.readyState === WebSocket.OPEN) {
-        openaiWs.send(
-          JSON.stringify({
-            type: "input_audio_buffer.append",
-            audio: payload,
-          })
-        );
+        openaiWs.send(JSON.stringify({ type: "input_audio_buffer.append", audio: payload }));
       }
     }
   });
@@ -500,13 +506,13 @@ twilioWss.on("connection", (twilioWs) => {
   twilioWs.on("close", () => {
     globalState.twilioConnected = false;
     sendStatus();
-    broadcast({ type: "log", text: "[Twilio] stream closed" });
+    logServer("[Twilio] stream closed");
     try {
       if (openaiWs && openaiWs.readyState === WebSocket.OPEN) openaiWs.close();
     } catch {}
   });
 
   twilioWs.on("error", (err) => {
-    broadcast({ type: "log", text: `[Twilio] error ${err?.message || err}` });
+    logServer("[Twilio] error " + (err?.message || err));
   });
 });
