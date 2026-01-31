@@ -5,6 +5,7 @@ Purpose: Ground-truth knowledge and behavioral constraints for live call agent s
 THIS FILE IS AUTHORITATIVE.
 If information is not explicitly stated here, ASK A CLARIFYING QUESTION.
 DO NOT invent, assume, or extrapolate.
+Make sure responses are in english only
 
 ========================================================
 0) OUTPUT CONTRACT (NON-NEGOTIABLE)
