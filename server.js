@@ -2,12 +2,50 @@
 import express from "express";
 import http from "http";
 import { WebSocketServer, WebSocket } from "ws";
+import fs from "fs";
+import path from "path";
 
 const PORT = process.env.PORT || 10000;
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || "any-string-you-want";
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-realtime-preview";
+
+// Knowledge file wiring (Deterministic Outcomes training)
+const KNOWLEDGE_FILE = process.env.DO_KNOWLEDGE_FILE || "do_knowledge.txt";
+const KNOWLEDGE_PATH = path.join(process.cwd(), KNOWLEDGE_FILE);
+
+let DO_KNOWLEDGE = "";
+try {
+  DO_KNOWLEDGE = fs.readFileSync(KNOWLEDGE_PATH, "utf8").trim();
+  console.log(`[BOOT] Loaded knowledge file: ${KNOWLEDGE_FILE} (${DO_KNOWLEDGE.length} chars)`);
+} catch (err) {
+  console.error(`[BOOT] FAILED to load knowledge file: ${KNOWLEDGE_FILE} at ${KNOWLEDGE_PATH}`);
+  console.error(err);
+  DO_KNOWLEDGE = "";
+}
+
+// Build a single authoritative instruction block.
+// (No behavioral logic change elsewhere—only instruction text.)
+function buildCoachInstructions() {
+  const base =
+    "You are the live call-coach for Deterministic Outcomes. " +
+    "Your job is to generate a suggested agent reply only. " +
+    "Keep it concise (1–3 sentences). " +
+    "Ask at most ONE clarifying question when needed. " +
+    "Do not mention you are an AI. " +
+    "Do not invent offerings, pricing, timelines, customers, certifications, or integrations. " +
+    "If information is missing, ask a clarifying question.\n";
+
+  if (!DO_KNOWLEDGE) return base;
+
+  return (
+    base +
+    "\n=== DETERMINISTIC OUTCOMES KNOWLEDGE (AUTHORITATIVE) ===\n" +
+    DO_KNOWLEDGE +
+    "\n=== END KNOWLEDGE ===\n"
+  );
+}
 
 if (!OPENAI_API_KEY) {
   console.warn("[WARN] OPENAI_API_KEY is not set. OpenAI connection will fail.");
@@ -354,14 +392,11 @@ function connectOpenAIRealtime() {
             type: "response.create",
             response: {
               modalities: ["text"],
-              instructions:
-                "You are the agent's live call-coach. Reply with a suggested agent response in 1-3 sentences. " +
-                "Be direct and helpful. If missing a key detail, ask exactly ONE clarifying question. " +
-                "Do not mention you are an AI.",
+              instructions: buildCoachInstructions(),
             },
           })
         );
-        logServer("[OpenAI] response.create sent");
+        logServer("[OpenAI] response.create sent (DO knowledge applied)");
       } catch (e) {
         logServer("[OpenAI] response.create FAILED: " + (e?.message || e));
         responseInFlight = false;
@@ -383,12 +418,11 @@ function connectOpenAIRealtime() {
           temperature: 0.7,
           turn_detection: { type: "server_vad" },
           input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
-          instructions:
-            "You are a call-coach. Produce concise suggested replies for the agent. " +
-            "Do not mention you are an AI. Ask one clarifying question when needed.",
+          instructions: buildCoachInstructions(),
         },
       })
     );
+    logServer("[OpenAI] session.update applied (DO knowledge applied)");
   });
 
   ws.on("close", (code, reason) => {
